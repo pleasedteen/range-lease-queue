@@ -1,0 +1,20 @@
+{
+  "name": "tile-validation-queue",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Shared tile-validation queue for an offline rendering team (range leases, splits, idempotent batches, durable state)",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/server.ts",
+    "worker": "node --disable-warning=ExperimentalWarning src/worker.ts",
+    "test": "node --disable-warning=ExperimentalWarning test/e2e.ts",
+    "check": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}
