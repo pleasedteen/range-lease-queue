@@ -18,11 +18,21 @@
 //     double-counts and can always be looked up afterwards.
 //
 // Persistence: the whole state is interval-level and small, so every mutation
-// synchronously rewrites one JSON file atomically (tmp + rename). A restart
-// simply reloads it: confirmed results, current assignments and unexpired
-// leases all survive.
+// synchronously rewrites one JSON file atomically (tmp + rename, with fsync of
+// the file and its directory). Several service processes may serve the same
+// queue from one shared DATA_DIR: a kernel flock(2) on a sibling lock file
+// serializes their mutations (held for the lifetime of a helper child process,
+// so the OS releases it automatically even if the service is SIGKILLed), and
+// each process reloads the state file under the lock before touching its
+// in-memory copy, so every entry always settles requests against the newest
+// durable state. A restart simply reloads it: confirmed results, current
+// assignments and unexpired leases all survive.
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
+import {
+  closeSync, constants as FS, existsSync, fsyncSync, mkdirSync,
+  openSync, readFileSync, renameSync, writeSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 
@@ -71,11 +81,28 @@ export interface BatchRecord {
   at: number;
 }
 
+/**
+ * Idempotency record for a claim request. If the response to a claim is lost
+ * (e.g. the service entry died before the client received it), retrying the
+ * *same* claimId through any service entry returns the original lease instead
+ * of assigning something new -- as long as that assignment is still the
+ * current one for the segment.
+ */
+export interface ClaimRecord {
+  claimId: string;
+  workerId: string;
+  segmentId: string;
+  epoch: number;
+  token: string;
+  at: number;
+}
+
 export interface State {
   jobs: Record<string, Job>;
   segments: Record<string, Segment>;
   confirmed: Record<string, Range[]>; // jobId -> merged inclusive ranges
   batches: Record<string, BatchRecord>; // batchId -> recorded outcome
+  claims?: Record<string, ClaimRecord>; // claimId -> recorded assignment
 }
 
 // ---------------------------------------------------------------------------
@@ -180,25 +207,167 @@ export class Store {
   state: State;
   readonly dir: string;
   readonly file: string;
+  private readonly lockPath: string;
+  /** lock is not reentrant: each request handler acquires it at most once */
+  private locked = false;
   readonly cfg: StoreConfig;
 
-  constructor(dir: string, cfg: StoreConfig) {
+  private constructor(dir: string, cfg: StoreConfig, state: State) {
     this.dir = dir;
     this.cfg = cfg;
     mkdirSync(dir, { recursive: true });
     this.file = join(dir, 'state.json');
-    if (existsSync(this.file)) {
-      this.state = JSON.parse(readFileSync(this.file, 'utf8')) as State;
-    } else {
-      this.state = { jobs: {}, segments: {}, confirmed: {}, batches: {} };
-      this.save();
+    this.lockPath = join(dir, 'state.lock');
+    this.state = state;
+    this.state.claims ??= {};
+  }
+
+  /**
+   * Construct under the exclusive lock so two services starting together
+   * cannot both initialize an empty state.
+   */
+  static async create(dir: string, cfg: StoreConfig): Promise<Store> {
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'state.json');
+    const lockPath = join(dir, 'state.lock');
+    const probe = openSync(lockPath, FS.O_RDWR | FS.O_CREAT, 0o644);
+    closeSync(probe);
+    const store = new Store(dir, cfg, { jobs: {}, segments: {}, confirmed: {}, batches: {}, claims: {} });
+    await store.acquireLockAsync();
+    try {
+      if (existsSync(file)) {
+        store.state = JSON.parse(readFileSync(file, 'utf8')) as State;
+        store.state.claims ??= {};
+      } else {
+        store.saveLocked();
+      }
+    } finally {
+      store.releaseLock();
+    }
+    return store;
+  }
+
+  /**
+   * Re-read the durable state. Another service entry sharing this DATA_DIR may
+   * have advanced it since our last lock; under the lock the file is stable.
+   */
+  private reload(): void {
+    this.state = JSON.parse(readFileSync(this.file, 'utf8')) as State;
+    this.state.claims ??= {};
+  }
+
+  /**
+   * Cross-process mutual exclusion via kernel flock(2). The helper is a bash
+   * process that opens the lock file on fd 9, takes the flock with its
+   * builtin, and then `exec sleep N`s in place: the sleep image keeps fd 9 (and
+   * thus the lock) and there is no intermediate shell child holding a copy.
+   * Killing the helper closes fd 9 and the kernel releases the lock instantly;
+   * if this service is SIGKILLed first, the sleep TTL reaps the orphan. Grant
+   * is detected via /proc (comm becomes "sleep"). Node 22 exposes no flock
+   * API, hence the helper.
+   */
+  private static readonly LOCK_HOLD_SECONDS = 600;
+  private static readonly LOCK_WAIT_MS = 30_000;
+
+  private lockHolder: ChildProcess | null = null;
+
+  private async acquireLockAsync(): Promise<void> {
+    if (this.locked) throw new Error('store lock is not reentrant');
+    const probe = openSync(this.lockPath, FS.O_RDWR | FS.O_CREAT, 0o644);
+    closeSync(probe);
+    const holder = spawn(
+      'bash',
+      ['-c', `exec 9>"${this.lockPath}"; flock 9; exec sleep ${Store.LOCK_HOLD_SECONDS}`],
+      { stdio: 'ignore' },
+    );
+    this.lockHolder = holder;
+    const parked = new Int32Array(new SharedArrayBuffer(4));
+    const deadline = Date.now() + Store.LOCK_WAIT_MS;
+    for (;;) {
+      if (holder.exitCode !== null || holder.signalCode !== null) {
+        this.lockHolder = null;
+        throw new Error(`queue lock helper exited early (code=${holder.exitCode} signal=${holder.signalCode})`);
+      }
+      // bash -> sleep transition happens only AFTER the flock was granted.
+      let comm = '';
+      try {
+        comm = readFileSync(`/proc/${holder.pid}/comm`, 'utf8').trim();
+      } catch {
+        // proc entry briefly unavailable; retry
+      }
+      if (comm === 'sleep') {
+        this.locked = true;
+        return;
+      }
+      if (Date.now() > deadline) {
+        holder.kill('SIGKILL');
+        this.lockHolder = null;
+        throw new Error(`timed out after ${Store.LOCK_WAIT_MS}ms waiting for the queue lock at ${this.lockPath}`);
+      }
+      Atomics.wait(parked, 0, 0, 15);
     }
   }
 
-  private save(): void {
+  private releaseLock(): void {
+    if (!this.lockHolder) return;
+    // Killing sleep closes fd 9; the kernel releases the flock immediately.
+    // If this service dies first, the sleep TTL reaps the orphan.
+    try {
+      this.lockHolder.kill('SIGTERM');
+    } catch {
+      // already gone
+    }
+    this.lockHolder = null;
+    this.locked = false;
+  }
+
+  /**
+   * Run `fn` with the cross-process exclusive lock. The durable file is
+   * reloaded first, so the handler always settles against state that already
+   * includes every mutation committed by the other service entry.
+   */
+  async withWriteLock<T>(fn: () => T): Promise<T> {
+    await this.acquireLockAsync();
+    try {
+      this.reload();
+      return fn();
+    } finally {
+      this.releaseLock();
+    }
+  }
+
+  /**
+   * Read-only section. The same exclusive lock is taken (handlers are short
+   * and fully serialized anyway) plus a reload, making changes committed by
+   * the other entry immediately observable through this one.
+   */
+  async withReadLock<T>(fn: () => T): Promise<T> {
+    await this.acquireLockAsync();
+    try {
+      this.reload();
+      return fn();
+    } finally {
+      this.releaseLock();
+    }
+  }
+
+  /** durable atomic write; the caller must already hold the exclusive lock */
+  private saveLocked(): void {
     const tmp = `${this.file}.tmp`;
-    writeFileSync(tmp, JSON.stringify(this.state));
+    const fd = openSync(tmp, FS.O_WRONLY | FS.O_CREAT | FS.O_TRUNC, 0o644);
+    try {
+      writeSync(fd, JSON.stringify(this.state));
+      fsyncSync(fd); // bytes hit disk before the rename publishes them
+    } finally {
+      closeSync(fd);
+    }
     renameSync(tmp, this.file); // atomic on POSIX
+    const dirFd = openSync(this.dir, FS.O_RDONLY);
+    try {
+      fsyncSync(dirFd); // persist the rename itself
+    } finally {
+      closeSync(dirFd);
+    }
   }
 
   private confirmedOf(jobId: string): Range[] {
@@ -236,7 +405,7 @@ export class Store {
     this.state.jobs[job.id] = job;
     this.state.segments[seg.id] = seg;
     this.state.confirmed[job.id] = [];
-    this.save();
+    this.saveLocked();
     return { ok: true, job, segment: seg };
   }
 
@@ -271,10 +440,34 @@ export class Store {
 
   // ------------------------------------------------------------ claims ----
 
-  claim(workerId: string, jobId: string | undefined, leaseMs: number | undefined):
-    Result<{ segment: Segment; token: string; todoRanges: Range[]; takeover: boolean }> {
+  claim(workerId: string, jobId: string | undefined, leaseMs: number | undefined, claimId?: string):
+    Result<{ segment: Segment; token: string; todoRanges: Range[]; takeover: boolean; replayed: boolean }> {
     const now = Date.now();
     const lease = Math.max(100, Math.min(leaseMs ?? this.cfg.defaultLeaseMs, this.cfg.maxLeaseMs));
+
+    // Claim idempotency: if this exact claim request already took effect (the
+    // response was lost), replay its original lease through whichever service
+    // entry receives the retry -- provided that assignment is still the
+    // current epoch of the segment.
+    if (claimId) {
+      const prior = this.state.claims![claimId];
+      if (prior) {
+        if (prior.workerId !== workerId) {
+          return err(409, 'CLAIM_ID_CONFLICT', `claimId ${claimId} is already bound to worker ${prior.workerId}`);
+        }
+        const seg = this.state.segments[prior.segmentId];
+        if (seg && seg.state === 'leased' && seg.epoch === prior.epoch && seg.token === prior.token) {
+          return {
+            ok: true, segment: seg, token: prior.token,
+            todoRanges: subtractRanges(this.confirmedOf(seg.jobId), seg.start, seg.end),
+            takeover: prior.epoch > 1, replayed: true,
+          };
+        }
+        // The assignment has since ended (release/expiry/split); the claim id
+        // is consumed, so the retry performs a fresh assignment below.
+      }
+    }
+
     const jobCreated = (s: Segment) => this.state.jobs[s.jobId]?.createdAt ?? 0;
     const order = (a: Segment, b: Segment) => jobCreated(a) - jobCreated(b) || a.start - b.start;
     const candidates = Object.values(this.state.segments)
@@ -292,13 +485,19 @@ export class Store {
     pick.epoch += 1; // ends the previous assignment: old tokens die here
     pick.token = randomUUID();
     pick.expiresAt = now + lease;
-    this.save();
+    if (claimId) {
+      this.state.claims![claimId] = {
+        claimId, workerId, segmentId: pick.id, epoch: pick.epoch, token: pick.token, at: now,
+      };
+    }
+    this.saveLocked();
     return {
       ok: true,
       segment: pick,
       token: pick.token,
       todoRanges: subtractRanges(this.confirmedOf(pick.jobId), pick.start, pick.end),
       takeover,
+      replayed: false,
     };
   }
 
@@ -325,7 +524,7 @@ export class Store {
     seg.owner = null;
     seg.token = null;
     seg.expiresAt = null;
-    this.save();
+    this.saveLocked();
     return { ok: true, segment: seg };
   }
 
@@ -409,7 +608,7 @@ export class Store {
         }
       }
     }
-    this.save();
+    this.saveLocked();
     return { ok: true, batchId, replay: false, outcome, jobComplete: this.isComplete(seg.jobId) };
   }
 
@@ -453,7 +652,7 @@ export class Store {
     };
     seg.end = cut - 1;
     this.state.segments[tail.id] = tail;
-    this.save();
+    this.saveLocked();
     return { ok: true, retained: seg, spawned: tail };
   }
 
@@ -475,7 +674,7 @@ export class Store {
     }
     front.end = seg.end; // front lease now covers the returned remainder
     delete this.state.segments[seg.id];
-    this.save();
+    this.saveLocked();
     return { ok: true, front, removed: seg.id };
   }
 

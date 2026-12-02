@@ -8,9 +8,13 @@
 //   MAX_LEASE_MS   max lease a worker may ask  (default 300000)
 //   SCHEDULER_KEY  shared key for scheduler ops (default "dev-scheduler-key")
 //
-// All handlers mutate state synchronously once the request body is parsed, so
-// submissions, splits and returns are settled strictly in the order they take
-// effect. Every mutation is persisted before the response is sent.
+// Two service processes may run at once against the SAME DATA_DIR (e.g. on
+// different ports behind one queue address). A cross-process flock serializes
+// mutations and each entry reloads state.json under the lock, so a change
+// committed at one entry is immediately observable at the other, and racing
+// requests for the last claim slot settle one at a time with an explicit
+// capacity error for the loser. Read handlers take the same lock and reload
+// as well, so they never serve a stale in-memory copy.
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
@@ -30,7 +34,7 @@ const cfg = {
 };
 
 const fixture = loadFixture(cfg.fixturePath);
-const store = new Store(cfg.dataDir, {
+const store = await Store.create(cfg.dataDir, {
   maxSegments: cfg.maxSegments,
   defaultLeaseMs: cfg.defaultLeaseMs,
   maxLeaseMs: cfg.maxLeaseMs,
@@ -81,39 +85,41 @@ const server = createServer(async (req, res) => {
       return send(res, 200, { ok: true, now: Date.now(), uptimeMs: Date.now() - startedAt });
     }
     if (method === 'GET' && path === '/stats') {
-      return send(res, 200, { ...store.stats(), uptimeMs: Date.now() - startedAt });
+      const stats = await store.withReadLock(() => store.stats());
+      return send(res, 200, { ...stats, uptimeMs: Date.now() - startedAt });
     }
 
     // -- jobs ---------------------------------------------------------------
     if (method === 'POST' && path === '/jobs') {
       const body = (await readBody(req)) as { start?: number; end?: number };
-      const out = store.createJob(body.start as number, body.end as number);
+      const out = await store.withWriteLock(() => store.createJob(body.start as number, body.end as number));
       if (!out.ok) return send(res, out.status, out);
       console.log(`[svc] job ${out.job.id.slice(0, 8)} range [${out.job.start}, ${out.job.end}] accepted`);
       return send(res, 201, out);
     }
     let m = path.match(/^\/jobs\/([0-9a-f-]+)$/);
     if (method === 'GET' && m) {
-      const view = store.jobView(m[1]);
+      const view = await store.withReadLock(() => store.jobView(m![1]));
       return view ? send(res, 200, view) : send(res, 404, { error: 'UNKNOWN_JOB' });
     }
     m = path.match(/^\/jobs\/([0-9a-f-]+)\/tiles\/(-?\d+)$/);
     if (method === 'GET' && m) {
-      const view = store.tileView(m[1], Number(m[2]));
+      const view = await store.withReadLock(() => store.tileView(m![1], Number(m![2])));
       return view ? send(res, 200, view) : send(res, 404, { error: 'UNKNOWN_JOB' });
     }
 
     // -- claims -------------------------------------------------------------
     if (method === 'POST' && path === '/claims') {
-      const body = (await readBody(req)) as { workerId?: string; jobId?: string; leaseMs?: number };
+      const body = (await readBody(req)) as { workerId?: string; jobId?: string; leaseMs?: number; claimId?: string };
       if (!body.workerId || typeof body.workerId !== 'string') {
         return send(res, 400, { error: 'BAD_BODY', message: 'workerId is required' });
       }
-      const out = store.claim(body.workerId, body.jobId, body.leaseMs);
+      const out = await store.withWriteLock(() =>
+        store.claim(body.workerId as string, body.jobId, body.leaseMs, body.claimId));
       if (!out.ok) return send(res, out.status, out);
       console.log(
-        `[svc] ${body.workerId} ${out.takeover ? 'took over' : 'claimed'} seg ${out.segment.id.slice(0, 8)} ` +
-        `[${out.segment.start}, ${out.segment.end}] epoch=${out.segment.epoch}`,
+        `[svc] ${body.workerId} ${out.replayed ? 'replayed lease on' : out.takeover ? 'took over' : 'claimed'} ` +
+        `seg ${out.segment.id.slice(0, 8)} [${out.segment.start}, ${out.segment.end}] epoch=${out.segment.epoch}`,
       );
       return send(res, 201, out);
     }
@@ -121,7 +127,8 @@ const server = createServer(async (req, res) => {
     // -- segments -----------------------------------------------------------
     m = path.match(/^\/segments\/([0-9a-f-]+)$/);
     if (method === 'GET' && m) {
-      const view = store.segmentView(m[1], url.searchParams.get('token') ?? undefined);
+      const token = url.searchParams.get('token') ?? undefined;
+      const view = await store.withReadLock(() => store.segmentView(m![1], token));
       return view ? send(res, 200, view) : send(res, 404, { error: 'UNKNOWN_SEGMENT' });
     }
     m = path.match(/^\/segments\/([0-9a-f-]+)\/submissions$/);
@@ -130,7 +137,8 @@ const server = createServer(async (req, res) => {
       if (!body.token || !body.batchId || !Array.isArray(body.results)) {
         return send(res, 400, { error: 'BAD_BODY', message: 'token, batchId and results[] are required' });
       }
-      const out = store.submit(m[1], body.token, body.batchId, body.results);
+      const out = await store.withWriteLock(() =>
+        store.submit(m![1], body.token as string, body.batchId as string, body.results!));
       if (!out.ok) return send(res, out.status, out);
       const o = out.outcome;
       console.log(
@@ -143,7 +151,7 @@ const server = createServer(async (req, res) => {
     m = path.match(/^\/segments\/([0-9a-f-]+)\/release$/);
     if (method === 'POST' && m) {
       const body = (await readBody(req)) as { token?: string };
-      const out = store.release(m[1], String(body.token ?? ''));
+      const out = await store.withWriteLock(() => store.release(m![1], String(body.token ?? '')));
       if (!out.ok) return send(res, out.status, out);
       return send(res, 200, out);
     }
@@ -156,7 +164,7 @@ const server = createServer(async (req, res) => {
       }
       if (m[2] === 'splits') {
         const body = (await readBody(req)) as { fromTile?: number };
-        const out = store.split(m[1], body.fromTile as number);
+        const out = await store.withWriteLock(() => store.split(m![1], body.fromTile as number));
         if (!out.ok) return send(res, out.status, out);
         console.log(
           `[svc] split seg ${out.retained.id.slice(0, 8)} -> retained [${out.retained.start}, ${out.retained.end}] ` +
@@ -164,7 +172,7 @@ const server = createServer(async (req, res) => {
         );
         return send(res, 201, out);
       }
-      const out = store.returnToFront(m[1]);
+      const out = await store.withWriteLock(() => store.returnToFront(m![1]));
       if (!out.ok) return send(res, out.status, out);
       console.log(`[svc] seg ${out.removed.slice(0, 8)} returned to front lease ${out.front.id.slice(0, 8)} -> [${out.front.start}, ${out.front.end}]`);
       return send(res, 200, out);
@@ -173,7 +181,7 @@ const server = createServer(async (req, res) => {
     // -- batches ------------------------------------------------------------
     m = path.match(/^\/batches\/([^/]+)$/);
     if (method === 'GET' && m) {
-      const rec = store.batchView(decodeURIComponent(m[1]));
+      const rec = await store.withReadLock(() => store.batchView(decodeURIComponent(m![1])));
       return rec
         ? send(res, 200, rec)
         : send(res, 404, { error: 'UNKNOWN_BATCH', message: 'no batch recorded under this id' });

@@ -146,11 +146,12 @@ interface WorkerHandle {
   done: Promise<{ code: number | null; output: string }>;
 }
 
-function runWorker(name: string, port: number, opts: { jobId?: string; steps: unknown[] }): WorkerHandle {
+function runWorker(name: string, port: number | number[], opts: { jobId?: string; steps: unknown[] }): WorkerHandle {
+  const ports = Array.isArray(port) ? port : [port];
   const args = [
     '--disable-warning=ExperimentalWarning',
     join(ROOT, 'src', 'worker.ts'),
-    '--server', `http://127.0.0.1:${port}`,
+    '--server', ports.map((p) => `http://127.0.0.1:${p}`).join(','),
     '--worker-id', name,
     '--fixture', FIXTURE,
     '--steps', JSON.stringify(opts.steps),
@@ -441,6 +442,186 @@ async function main(): Promise<void> {
   check('job G complete with the full range confirmed', viewG.complete === true && JSON.stringify(viewG.confirmedRanges) === '[[1,300]]');
   const statsFinal = await api(PORT1, 'GET', '/stats');
   check('completed portions released their slots', statsFinal.body.segmentsUsed <= 8, JSON.stringify(statsFinal.body));
+
+  // ============================================================== Phase H ==
+  banner('Phase H — two service entries on one shared queue (HA over one DATA_DIR)');
+
+  // Two independent service processes, different ports, SAME state directory.
+  const HA_DIR = join(RUN, 'ha');
+  const PORT_HA1 = PORT2 + 1100;
+  const PORT_HA2 = PORT2 + 1200;
+  const ha1 = startServer('HA1', PORT_HA1, HA_DIR, 3, 60000);
+  await waitHealthy(PORT_HA1, ha1);
+  const ha2 = startServer('HA2', PORT_HA2, HA_DIR, 3, 60000);
+  await waitHealthy(PORT_HA2, ha2);
+  console.log(`· HA1 :${PORT_HA1} and HA2 :${PORT_HA2} share ${HA_DIR} (maxSegments=3, leaseMs=60000)`);
+
+  // --- H1: any entry sees changes confirmed through the other ---------------
+  const jobH = (await api(PORT_HA1, 'POST', '/jobs', { start: 1, end: 80 })).body;
+  check('job H created through entry HA1', !!jobH.job?.id);
+  const viewViaHA2 = await api(PORT_HA2, 'GET', `/jobs/${jobH.job.id}`);
+  check('entry HA2 immediately sees the job created at HA1 (shared durable state)',
+    viewViaHA2.status === 200 && viewViaHA2.body.segments?.length === 1);
+
+  const claimH = await api(PORT_HA2, 'POST', '/claims', { workerId: 'hx', jobId: jobH.job.id, leaseMs: 60000, claimId: 'h-claim-1' });
+  check('segment claimed through entry HA2', claimH.status === 201 && claimH.body.replayed === false);
+  const subH = await api(PORT_HA1, 'POST', `/segments/${claimH.body.segment.id}/submissions`, {
+    token: claimH.body.token, batchId: 'h-batch-1', results: resultsFor(1, 20),
+  });
+  check('submission with the HA2 lease accepted through HA1', subH.status === 200 && subH.body.outcome.confirmed.length === 20);
+  const progressViaHA2 = await api(PORT_HA2, 'GET', `/jobs/${jobH.job.id}`);
+  check('HA2 shows the progress confirmed via HA1 (20 tiles)', progressViaHA2.body.confirmedCount === 20);
+
+  // --- H2: claim idempotency — lost claim response replayed at either entry -
+  const retrySameClaimHA1 = await api(PORT_HA1, 'POST', '/claims', { workerId: 'hx', jobId: jobH.job.id, leaseMs: 60000, claimId: 'h-claim-1' });
+  check('same claimId retried at HA1 replays the ORIGINAL lease (same token/epoch, replayed=true)',
+    retrySameClaimHA1.status === 201 && retrySameClaimHA1.body.replayed === true &&
+    retrySameClaimHA1.body.token === claimH.body.token &&
+    retrySameClaimHA1.body.segment.id === claimH.body.segment.id,
+    JSON.stringify(retrySameClaimHA1.body));
+  const retrySameClaimHA2 = await api(PORT_HA2, 'POST', '/claims', { workerId: 'hx', jobId: jobH.job.id, leaseMs: 60000, claimId: 'h-claim-1' });
+  check('the replay is entry-independent: HA2 returns the same lease too',
+    retrySameClaimHA2.body.replayed === true && retrySameClaimHA2.body.token === claimH.body.token);
+
+  // --- H3: cross-entry races for the last claim slot: exactly one winner ----
+  // Queue cap is 3; job H already holds one slot (2 of 3 left).
+
+  // H3a: concurrent job creation across entries fighting for the LAST slot.
+  // Take one more slot first so the queue sits at 2/3, leaving exactly one.
+  const jH2 = (await api(PORT_HA1, 'POST', '/jobs', { start: 101, end: 110 })).body;
+  check('one more job brings the 3-cap queue to 2 portions', !!jH2.job?.id);
+  const statsBeforeRace = (await api(PORT_HA2, 'GET', '/stats')).body;
+  check('exactly one slot remains before the race', statsBeforeRace.segmentsUsed === 2,
+    JSON.stringify(statsBeforeRace));
+  const raceJob = await Promise.all([
+    api(PORT_HA1, 'POST', '/jobs', { start: 301, end: 310 }),
+    api(PORT_HA2, 'POST', '/jobs', { start: 401, end: 410 }),
+  ]);
+  const acceptedJobs = raceJob.filter((r) => r.status === 201);
+  const fullJobs = raceJob.filter((r) => r.status === 409 && r.body.error === 'QUEUE_FULL');
+  check('concurrent cross-entry job creation: exactly one accepted, one receives 409 QUEUE_FULL',
+    acceptedJobs.length === 1 && fullJobs.length === 1,
+    raceJob.map((r) => `${r.status}:${r.body.error ?? 'ok'}`).join(' '));
+
+  // H3b: concurrent splits across entries racing for the last slot.
+  // Complete jH2 to free one slot (back to 2/3), then split at both entries.
+  const claimFill = await api(PORT_HA1, 'POST', '/claims', { workerId: 'hf', jobId: jH2.job.id, leaseMs: 60000 });
+  await api(PORT_HA1, 'POST', `/segments/${claimFill.body.segment.id}/submissions`, {
+    token: claimFill.body.token, batchId: 'h-fill', results: resultsFor(101, 110),
+  });
+  const statsMid = (await api(PORT_HA2, 'GET', '/stats')).body;
+  check('completing a job freed one portion slot (3-cap queue back to 2)',
+    statsMid.segmentsUsed === 2, JSON.stringify(statsMid));
+  const raceSplit = await Promise.all([
+    api(PORT_HA1, 'POST', `/segments/${claimH.body.segment.id}/splits`, { fromTile: 25 }, true),
+    api(PORT_HA2, 'POST', `/segments/${claimH.body.segment.id}/splits`, { fromTile: 25 }, true),
+  ]);
+  const splitWins = raceSplit.filter((r) => r.status === 201);
+  const splitLosses = raceSplit.filter((r) => r.status === 409 && r.body.error === 'QUEUE_FULL');
+  check('concurrent cross-entry splits for the last slot: one succeeds, one gets 409 QUEUE_FULL',
+    splitWins.length === 1 && splitLosses.length === 1,
+    raceSplit.map((r) => `${r.status}:${r.body.error ?? 'ok'}`).join(' '));
+  // The loser's split must not have partially taken effect.
+  const segCountAfter = ((await api(PORT_HA1, 'GET', `/jobs/${jobH.job.id}`)).body.segments as any[]).length;
+  check('the losing split created no segment (single shared settlement order)', segCountAfter === 2);
+
+  // --- H4: lost claim response across entries — worker retries, same lease ---
+  // Free a slot by completing the race-winning job, then create H4.
+  const winnerJobId = acceptedJobs[0].body.job.id;
+  const claimWinner = await api(PORT_HA2, 'POST', '/claims', { workerId: 'hw', jobId: winnerJobId, leaseMs: 60000 });
+  const winnerStart = acceptedJobs[0].body.job.start;
+  await api(PORT_HA2, 'POST', `/segments/${claimWinner.body.segment.id}/submissions`, {
+    token: claimWinner.body.token, batchId: 'h-winner', results: resultsFor(winnerStart, winnerStart + 9),
+  });
+  const jobH4 = (await api(PORT_HA1, 'POST', '/jobs', { start: 501, end: 560 })).body;
+  check('capacity freed: job H4 [501,560] accepted for the failover worker', !!jobH4.job?.id, JSON.stringify(jobH4));
+
+  // A worker configured with both entries. It claims through HA1, then HA1 is
+  // killed while the worker holds an unexpired lease; the worker retries its
+  // next request at HA2 without restarting and keeps the same lease.
+  const wHA = runWorker('wha', [PORT_HA1, PORT_HA2], {
+    jobId: jobH4.job.id,
+    steps: [
+      { claim: { leaseMs: 60000 } },
+      { waitFile: join(RUN, 'resumeHA') },
+      { submitAll: true }, // continues under the SAME token after failover
+    ],
+  });
+  await waitFor('wha holds a lease on job H4', async () => {
+    const v = await api(PORT_HA2, 'GET', `/jobs/${jobH4.job.id}`);
+    return v.body?.segments?.some((s: any) => s.state === 'leased' && s.owner === 'wha') === true;
+  });
+  const leaseAtHA2 = (await api(PORT_HA2, 'GET', `/jobs/${jobH4.job.id}`)).body.segments.find((s: any) => s.owner === 'wha');
+  check('worker claimed through the HA entries', !!leaseAtHA2);
+
+  // Kill HA1 while the worker holds its lease: the lease must survive.
+  ha1.kill('SIGKILL');
+  await sleep(400);
+  const healthHA1 = await fetch(`http://127.0.0.1:${PORT_HA1}/health`).then(() => false).catch(() => true);
+  check('HA1 process is down', healthHA1);
+  const leaseAfterKill = await api(PORT_HA2, 'GET', `/segments/${leaseAtHA2.id}?token=${leaseAtHA2.token ?? ''}`);
+  check('unexpired lease remains valid at the surviving entry (no worker restart)',
+    leaseAfterKill.status === 200 && leaseAfterKill.body.state === 'leased' && leaseAfterKill.body.leaseValid === true);
+
+  // --- H5: worker switches entry without restart, confirmed progress stands --
+  writeFileSync(join(RUN, 'resumeHA'), 'go');
+  const whaResult = await wHA.done;
+  check('worker failed over to HA2 on its own and finished the portion (no restart, same lease)',
+    whaResult.code === 0 && whaResult.output.includes('trying http://127.0.0.1:'));
+  const viewH4 = await api(PORT_HA2, 'GET', `/jobs/${jobH4.job.id}`);
+  check('job H4 fully confirmed via the surviving entry; confirmed progress never rolled back',
+    viewH4.body.complete === true && viewH4.body.confirmedCount === 60 &&
+    JSON.stringify(viewH4.body.confirmedRanges) === '[[501,560]]');
+
+  // A restarted HA1 rejoins the same queue and immediately serves current state.
+  const ha1b = startServer('HA1', PORT_HA1, HA_DIR, 3, 60000);
+  await waitHealthy(PORT_HA1, ha1b);
+  const viewH4viaHA1 = await api(PORT_HA1, 'GET', `/jobs/${jobH4.job.id}`);
+  check('restarted HA1 rejoined and shows the state advanced while it was down',
+    viewH4viaHA1.status === 200 && viewH4viaHA1.body.complete === true &&
+    viewH4viaHA1.body.confirmedCount === 60);
+  const crossReplay = await api(PORT_HA1, 'POST', `/segments/${claimH.body.segment.id}/submissions`, {
+    token: claimH.body.token, batchId: 'h-batch-1', results: resultsFor(1, 20),
+  });
+  check('idempotent batch replay also works across entries (h-batch-1 replayed at restarted HA1)',
+    crossReplay.status === 200 && crossReplay.body.replay === true &&
+    crossReplay.body.outcome.confirmed.length === 20);
+
+  // --- H6: real lost-claim-response failover — same request at the other
+  // entry returns the original lease instead of a new assignment -------------
+  const jobH6 = (await api(PORT_HA2, 'POST', '/jobs', { start: 701, end: 740 })).body;
+  check('job H6 [701,740] accepted for the lost-response scenario', !!jobH6.job?.id, JSON.stringify(jobH6));
+  const whb = runWorker('whb', [PORT_HA1, PORT_HA2], {
+    jobId: jobH6.job.id,
+    steps: [
+      { claim: { leaseMs: 60000, claimId: 'whb-stable-claim-1' } }, // lands at HA1
+      { waitFile: join(RUN, 'resumeHB') },
+      // The SAME claim request (same claimId) retried through HA2 after the
+      // entry failover: must return the original lease, not a new assignment.
+      { claim: { leaseMs: 60000, claimId: 'whb-stable-claim-1' } },
+      { submitAll: true },
+    ],
+  });
+  await waitFor('whb holds a lease on job H6', async () => {
+    const v = await api(PORT_HA2, 'GET', `/jobs/${jobH6.job.id}`);
+    return v.body?.segments?.some((s: any) => s.state === 'leased' && s.owner === 'whb') === true;
+  });
+  const leaseHB = (await api(PORT_HA2, 'GET', `/jobs/${jobH6.job.id}`)).body.segments.find((s: any) => s.owner === 'whb');
+  ha1b.kill('SIGKILL'); // entry that served the original claim disappears
+  await sleep(400);
+  writeFileSync(join(RUN, 'resumeHB'), 'go');
+  const whbResult = await whb.done;
+  check('retried claim after entry failover returned the original lease (replayed, same token)',
+    whbResult.code === 0 && /replayed seg/.test(whbResult.output) &&
+    !/took over/.test(whbResult.output),
+    whbResult.output.split('\n').filter((l) => l.includes('seg')).join(' | '));
+  const viewH6 = await api(PORT_HA2, 'GET', `/jobs/${jobH6.job.id}`);
+  check('job H6 completed through the surviving entry under the recovered lease',
+    viewH6.body.complete === true && viewH6.body.confirmedCount === 40 &&
+    viewH6.body.segments.every((s: any) => s.epoch <= 2),
+    JSON.stringify(viewH6.body.segments));
+
+  ha2.kill('SIGKILL');
 
   // ============================================================== summary ==
   const dt = ((Date.now() - t0) / 1000).toFixed(1);

@@ -4,9 +4,17 @@
 // still-unconfirmed tiles under the new token without recomputing.
 //
 // Usage:
-//   node src/worker.ts --server http://127.0.0.1:8641 --worker-id w1 \
+//   node src/worker.ts --server http://127.0.0.1:8641,http://127.0.0.1:8642 \
+//        --worker-id w1 \
 //        [--fixture fixtures/project-fixture.json] [--job-id <id>] \
 //        [--lease-ms 30000] [--batch-size 25] [--steps '<json>' | @file]
+//
+// --server accepts a comma-separated list of service entries fronting the
+// same queue (shared DATA_DIR). The worker sticks to one entry and rotates to
+// the next on connection failures without restarting; the same batchId (and,
+// for claims, the same claimId) is replayed at the new entry, so a request
+// whose response was lost returns the original lease / outcome rather than
+// taking effect twice.
 //
 // With no --steps the worker runs its default loop: claim -> submit everything
 // -> release, until the queue reports NO_WORK. For scripted scenarios a JSON
@@ -49,7 +57,11 @@ function parseArgs(argv: string[]): Record<string, string> {
 }
 
 const args = parseArgs(process.argv.slice(2));
-const SERVER = (args.server ?? 'http://127.0.0.1:8641').replace(/\/$/, '');
+// One queue may be reached through several equivalent service entries.
+const SERVERS = (args.server ?? 'http://127.0.0.1:8641')
+  .split(',')
+  .map((s) => s.trim().replace(/\/$/, ''))
+  .filter(Boolean);
 const WORKER_ID = args['worker-id'] ?? `w-${process.pid}`;
 const FIXTURE_PATH = args.fixture ?? './fixtures/project-fixture.json';
 const JOB_ID = args['job-id'];
@@ -71,8 +83,11 @@ interface ApiReply {
   body: any;
 }
 
+/** Index of the service entry currently preferred; rotates only on failures. */
+let entryIdx = 0;
+
 async function api(method: string, path: string, body?: unknown): Promise<ApiReply> {
-  const res = await fetch(`${SERVER}${path}`, {
+  const res = await fetch(`${SERVERS[entryIdx]}${path}`, {
     method,
     headers: { 'content-type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -87,15 +102,20 @@ async function api(method: string, path: string, body?: unknown): Promise<ApiRep
   return { status: res.status, body: parsed };
 }
 
-/** POST that tolerates lost responses: network failures retry the identical
- *  body (same batchId), and the service deduplicates it. */
+/** POST that tolerates lost responses and dead entries: on a network failure
+ *  it rotates to the next service entry and retries the IDENTICAL body, so the
+ *  same batchId / claimId is replayed there and the request takes effect at
+ *  most once. */
 async function apiWithRetry(method: string, path: string, body?: unknown): Promise<ApiReply> {
   let lastErr: unknown = null;
-  for (let attempt = 0; attempt < 6; attempt++) {
+  for (let attempt = 0; attempt < Math.max(6, SERVERS.length * 3); attempt++) {
     try {
       return await api(method, path, body);
     } catch (e) {
       lastErr = e;
+      const dead = SERVERS[entryIdx];
+      entryIdx = (entryIdx + 1) % SERVERS.length;
+      log(`entry ${dead} unreachable (${e instanceof Error ? e.message : String(e)}); trying ${SERVERS[entryIdx]}`);
       await sleep(80 * (attempt + 1));
     }
   }
@@ -131,6 +151,8 @@ class Worker {
   /** per-process run id + monotonic sequence => unique, retry-safe batch ids */
   readonly runId = randomUUID().slice(0, 8);
   batchSeq = 0;
+  /** monotonic sequence giving every claim attempt a stable, retry-safe id */
+  claimSeq = 0;
 
   valueFor(tile: number): string {
     let v = this.cache.get(tile);
@@ -141,11 +163,17 @@ class Worker {
     return v;
   }
 
-  async claim(overrides: { leaseMs?: number; jobId?: string } = {}): Promise<boolean> {
+  async claim(overrides: { leaseMs?: number; jobId?: string; claimId?: string } = {}): Promise<boolean> {
+    // A stable id per claim attempt: if the response is lost, retrying through
+    // any service entry returns this same lease instead of assigning twice.
+    // A scripted step may pin an explicit id to model retrying the SAME claim
+    // request after an entry failover.
+    const claimId = overrides.claimId ?? `${WORKER_ID}:${this.runId}:claim:${this.claimSeq++}`;
     const { status, body } = await apiWithRetry('POST', '/claims', {
       workerId: WORKER_ID,
       jobId: overrides.jobId ?? JOB_ID,
       leaseMs: overrides.leaseMs ?? LEASE_MS,
+      claimId,
     });
     if (status === 404) {
       log('no work available');
@@ -162,7 +190,7 @@ class Worker {
     };
     const todoCount = body.todoRanges.reduce((n: number, [a, b]: Range) => n + (b - a + 1), 0);
     log(
-      `${body.takeover ? 'took over' : 'claimed'} seg ${body.segment.id.slice(0, 8)} ` +
+      `${body.replayed ? 'replayed' : body.takeover ? 'took over' : 'claimed'} seg ${body.segment.id.slice(0, 8)} ` +
       `[${body.segment.start}, ${body.segment.end}] epoch=${body.segment.epoch} todo=${todoCount}`,
     );
     return true;
@@ -361,6 +389,7 @@ async function main(): Promise<void> {
     steps = [{ loop: true }];
   }
   const worker = new Worker();
+  log(`service entr${SERVERS.length === 1 ? 'y' : 'ies'}: ${SERVERS.join(', ')}`);
   await runSteps(worker, steps);
   log('done');
 }
