@@ -28,6 +28,15 @@ import { createHash, randomUUID } from 'node:crypto';
 
 export type Range = [number, number]; // inclusive [start, end]
 
+/** A bounded slice of a segment's pending (unconfirmed) ranges. */
+export interface TodoPage {
+  ranges: Range[];
+  /** first pending tile after this page, or null when nothing remains */
+  cursor: number | null;
+  /** true iff no pending tiles remain at/after the returned cursor */
+  complete: boolean;
+}
+
 export interface Job {
   id: string;
   start: number;
@@ -150,6 +159,43 @@ export function subtractRanges(ranges: Range[], s: number, e: number): Range[] {
   return out;
 }
 
+/**
+ * A bounded page of the not-yet-covered sub-ranges of [s, e], starting at
+ * `from`. At most `limit` pending ranges are returned, so a job whose
+ * confirmations are heavily fragmented never produces the full gap list in one
+ * response. `cursor` is the next pending tile after the page (null when nothing
+ * remains from the page onward); the following page starts there, so
+ * continuations advance by interval and never re-scan handled ranges.
+ */
+export function pendingPage(ranges: Range[], s: number, e: number, from: number, limit: number): TodoPage {
+  const cap = Math.max(1, Math.floor(limit));
+  const anchor = Number.isFinite(from) ? Math.floor(from) : s;
+  let cur = Math.max(s, Math.min(anchor, e + 1));
+  const out: Range[] = [];
+  // Walk the confirmed ranges from the cursor, emitting at most `cap` pending
+  // gaps. Ranges wholly before the cursor are skipped without being re-emitted.
+  let i = 0;
+  while (i < ranges.length && ranges[i]![1] < cur) i++;
+  for (; i < ranges.length && cur <= e; i++) {
+    const [a, b] = ranges[i]!;
+    if (a > e) break;
+    if (a > cur) {
+      out.push([cur, Math.min(a - 1, e)]);
+      cur = Math.min(a - 1, e) + 1;
+      if (out.length >= cap) break;
+    }
+    cur = Math.max(cur, b + 1);
+  }
+  if (out.length < cap && cur <= e) {
+    out.push([cur, e]);
+    cur = e + 1;
+  }
+  // Resume exactly at the next pending tile after this page, so continuations
+  // advance by interval and never regenerate handled ranges.
+  const cursor = cur <= e ? firstUncovered(ranges, cur, e) : null;
+  return { ranges: out, cursor, complete: cursor === null };
+}
+
 export function countRanges(ranges: Range[]): number {
   let n = 0;
   for (const [a, b] of ranges) n += b - a + 1;
@@ -165,6 +211,7 @@ export interface StoreConfig {
   defaultLeaseMs: number;
   maxLeaseMs: number;
   maxBatchSize: number;
+  todoPageRanges: number; // max pending ranges per claim/segment page
   expected: (tile: number) => string; // fixture verifier
 }
 
@@ -271,8 +318,8 @@ export class Store {
 
   // ------------------------------------------------------------ claims ----
 
-  claim(workerId: string, jobId: string | undefined, leaseMs: number | undefined):
-    Result<{ segment: Segment; token: string; todoRanges: Range[]; takeover: boolean }> {
+  claim(workerId: string, jobId: string | undefined, leaseMs: number | undefined, from?: number):
+    Result<{ segment: Segment; token: string; todoRanges: Range[]; todoCursor: number | null; todoComplete: boolean; takeover: boolean }> {
     const now = Date.now();
     const lease = Math.max(100, Math.min(leaseMs ?? this.cfg.defaultLeaseMs, this.cfg.maxLeaseMs));
     const jobCreated = (s: Segment) => this.state.jobs[s.jobId]?.createdAt ?? 0;
@@ -293,25 +340,31 @@ export class Store {
     pick.token = randomUUID();
     pick.expiresAt = now + lease;
     this.save();
+    const page = pendingPage(this.confirmedOf(pick.jobId), pick.start, pick.end, from ?? pick.start, this.cfg.todoPageRanges);
     return {
       ok: true,
       segment: pick,
       token: pick.token,
-      todoRanges: subtractRanges(this.confirmedOf(pick.jobId), pick.start, pick.end),
+      todoRanges: page.ranges,
+      todoCursor: page.cursor,
+      todoComplete: page.complete,
       takeover,
     };
   }
 
-  segmentView(segmentId: string, token: string | undefined) {
+  segmentView(segmentId: string, token: string | undefined, from?: number) {
     const seg = this.state.segments[segmentId];
     if (!seg) return null;
     const now = Date.now();
+    const page = pendingPage(this.confirmedOf(seg.jobId), seg.start, seg.end, from ?? seg.start, this.cfg.todoPageRanges);
     return {
       id: seg.id, jobId: seg.jobId, start: seg.start, end: seg.end,
       state: seg.state, owner: seg.owner, epoch: seg.epoch, expiresAt: seg.expiresAt,
       tokenValid: token !== undefined && seg.state === 'leased' && seg.token === token,
       leaseValid: seg.state === 'leased' && (seg.expiresAt ?? 0) > now,
-      todoRanges: subtractRanges(this.confirmedOf(seg.jobId), seg.start, seg.end),
+      todoRanges: page.ranges,
+      todoCursor: page.cursor,
+      todoComplete: page.complete,
     };
   }
 

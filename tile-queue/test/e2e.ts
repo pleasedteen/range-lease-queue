@@ -16,6 +16,7 @@ const fx = loadFixture(FIXTURE);
 
 const PORT1 = 18100 + Math.floor(Math.random() * 400);
 const PORT2 = PORT1 + 500;
+const PORT3 = PORT1 + 1000;
 
 // ------------------------------------------------------------ helpers ------
 
@@ -99,7 +100,8 @@ process.on('SIGTERM', () => {
   process.exit(143);
 });
 
-function startServer(name: string, port: number, dataDir: string, maxSegments: number, leaseMs: number): ChildProcess {
+function startServer(name: string, port: number, dataDir: string, maxSegments: number, leaseMs: number,
+  extraEnv: Record<string, string> = {}): ChildProcess {
   const proc = spawn(
     process.execPath,
     ['--disable-warning=ExperimentalWarning', join(ROOT, 'src', 'server.ts')],
@@ -114,6 +116,7 @@ function startServer(name: string, port: number, dataDir: string, maxSegments: n
         MAX_LEASE_MS: '120000',
         SCHEDULER_KEY: SCHED_KEY,
         FIXTURE_PATH: FIXTURE,
+        ...extraEnv,
       },
     },
   );
@@ -146,7 +149,7 @@ interface WorkerHandle {
   done: Promise<{ code: number | null; output: string }>;
 }
 
-function runWorker(name: string, port: number, opts: { jobId?: string; steps: unknown[] }): WorkerHandle {
+function runWorker(name: string, port: number, opts: { jobId?: string; steps: unknown[]; extraArgs?: string[] }): WorkerHandle {
   const args = [
     '--disable-warning=ExperimentalWarning',
     join(ROOT, 'src', 'worker.ts'),
@@ -156,6 +159,7 @@ function runWorker(name: string, port: number, opts: { jobId?: string; steps: un
     '--steps', JSON.stringify(opts.steps),
   ];
   if (opts.jobId) args.push('--job-id', opts.jobId);
+  if (opts.extraArgs) args.push(...opts.extraArgs);
   const proc = spawn(process.execPath, args, { cwd: ROOT });
   children.add(proc);
   let output = '';
@@ -180,6 +184,19 @@ function resultsFor(from: number, to: number): Array<{ tile: number; value: stri
   const out: Array<{ tile: number; value: string }> = [];
   for (let t = from; t <= to; t++) out.push({ tile: t, value: expectedValue(fx, t) });
   return out;
+}
+
+/** confirm one isolated tile at a time, fragmenting the job with single-tile gaps */
+async function sprinkleConfirmations(port: number, segId: string, token: string, tiles: number[], tag: string): Promise<void> {
+  for (const tile of tiles) {
+    await api(port, 'POST', `/segments/${segId}/submissions`, {
+      token, batchId: `${tag}-${tile}`, results: resultsFor(tile, tile),
+    });
+  }
+}
+
+function rangeCount(ranges: unknown): number {
+  return Array.isArray(ranges) ? ranges.length : -1;
 }
 
 async function jobView(port: number, jobId: string): Promise<any> {
@@ -238,6 +255,11 @@ async function main(): Promise<void> {
 
   writeFileSync(join(RUN, 'resumeA'), 'go');
   const w1r = await w1.done;
+  check('w1 resumed and finished 61..120 under its original token', w1r.code === 0);
+  await waitFor('job A fully confirmed', async () => {
+    const v = await jobView(PORT1, jobA.job.id);
+    return v.complete === true && JSON.stringify(v.confirmedRanges) === '[[1,120]]';
+  });
   const viewA = await jobView(PORT1, jobA.job.id);
   check('w1 resumed and finished 61..120 under its original token', w1r.code === 0);
   check('job A complete only after the whole original range was confirmed',
@@ -441,6 +463,187 @@ async function main(): Promise<void> {
   check('job G complete with the full range confirmed', viewG.complete === true && JSON.stringify(viewG.confirmedRanges) === '[[1,300]]');
   const statsFinal = await api(PORT1, 'GET', '/stats');
   check('completed portions released their slots', statsFinal.body.segmentsUsed <= 8, JSON.stringify(statsFinal.body));
+
+  // ============================================================== Phase H ==
+  banner('Phase H — fragmented confirmations: paged todo, cursor continuation, no full gap list');
+  // Fresh server with a tiny page cap so paging is observable on a small job.
+  const s3 = startServer('S3', PORT3, join(RUN, 's3'), 4, 15000, { TODO_PAGE_RANGES: '3', MAX_BATCH_SIZE: '1' });
+  await waitHealthy(PORT3, s3);
+  console.log(`· S3 up on :${PORT3} (maxSegments=4, todoPageRanges=3)`);
+
+  const jobH = (await api(PORT3, 'POST', '/jobs', { start: 1, end: 60 })).body;
+  const claimH0 = await api(PORT3, 'POST', '/claims', { workerId: 'wh0', jobId: jobH.job.id, leaseMs: 60000 });
+  check('a contiguous unconfirmed portion is one interval, not 60 tiles',
+    claimH0.status === 201 && rangeCount(claimH0.body.todoRanges) === 1
+    && claimH0.body.todoRanges[0][0] === 1 && claimH0.body.todoRanges[0][1] === 60,
+    JSON.stringify(claimH0.body));
+  // Fragment the segment: every third tile confirmed leaves alternating gaps.
+  await sprinkleConfirmations(PORT3, claimH0.body.segment.id, claimH0.body.token,
+    [1, 2, 3, 6, 7, 8, 11, 12, 13, 16, 17, 18, 21, 22, 23, 26, 27, 28, 31, 32, 33], 'h0');
+  await api(PORT3, 'POST', `/segments/${claimH0.body.segment.id}/release`, { token: claimH0.body.token });
+  const frag = await jobView(PORT3, jobH.job.id);
+  check('fragmented segment is confirmed at 21 interior tiles', frag.confirmedCount === 21, JSON.stringify(frag.confirmedRanges));
+
+  // First claim of a fragmented portion: page bounded to 3 ranges, with a cursor
+  // to continue from, instead of the full 7-range gap list.
+  const claimH = await api(PORT3, 'POST', '/claims', { workerId: 'wh0', jobId: jobH.job.id, leaseMs: 60000 });
+  check('first claim page of a fragmented portion is bounded (3 of 7 ranges) and carries a cursor',
+    claimH.status === 201 && rangeCount(claimH.body.todoRanges) <= 3 && claimH.body.todoCursor !== null
+    && claimH.body.todoComplete === false,
+    `${JSON.stringify(claimH.body.todoRanges)} cursor=${claimH.body.todoCursor}`);
+
+  // Page through with an explicit cursor: each page stays bounded, advances
+  // strictly forward (never behind the previous cursor) and never re-emits the
+  // already-confirmed tiles.
+  let from = 1;
+  let pages = 0;
+  let sawBound = true;
+  let monotonic = true;
+  let noEcho = true;
+  let finalCursor: number | null = 1;
+  const alreadyDone = new Set([1, 2, 3, 6, 7, 8, 11, 12, 13, 16, 17, 18, 21, 22, 23, 26, 27, 28, 31, 32, 33]);
+  while (pages < 40) {
+    const pg = await api(PORT3, 'GET', `/segments/${claimH.body.segment.id}?from=${from}`);
+    const ranges = pg.body.todoRanges as [number, number][];
+    if (rangeCount(ranges) > 3) sawBound = false;
+    for (const [a, b] of ranges) {
+      for (let t = a; t <= b; t++) if (alreadyDone.has(t)) noEcho = false;
+    }
+    pages++;
+    const cursor = pg.body.todoCursor as number | null;
+    if (cursor !== null) {
+      if (!(cursor > from)) monotonic = false;
+      from = cursor;
+    } else {
+      finalCursor = pg.body.todoComplete === true ? null : cursor;
+      break;
+    }
+  }
+  check(`each todo page stays bounded (${pages} pages, cap 3)`, sawBound && pages > 1);
+  check('continuation cursor advances strictly forward (no re-scan)', monotonic);
+  check('already-confirmed tiles never reappear in later pages', noEcho);
+  check('a bounded page walk reaches todoComplete without a full-range scan', finalCursor === null);
+  await api(PORT3, 'POST', `/segments/${claimH.body.segment.id}/release`, { token: claimH.body.token });
+
+  // End-to-end completion of a heavily fragmented job by a paging worker.
+  const ww1 = runWorker('wh1', PORT3, { jobId: jobH.job.id, steps: [{ claim: {} }, { submitAll: true }, { release: true }],
+    extraArgs: ['--batch-size', '1', '--max-inflight', '3'] });
+  const ww1r = await ww1.done;
+  const viewH = await jobView(PORT3, jobH.job.id);
+  check('worker pages through the fragmented job and completes it',
+    ww1r.code === 0 && viewH.complete === true && JSON.stringify(viewH.confirmedRanges) === '[[1,60]]',
+    JSON.stringify(viewH.confirmedRanges));
+  check('completing the job closed all of its portions', viewH.segments.every((s: any) => s.state === 'closed'));
+  check('page continuations are logged by the worker (todo pages > 1)', /page from=/.test(ww1r.output));
+
+  s3.kill('SIGKILL');
+
+  // ============================================================== Phase I ==
+  banner('Phase I — stalled first batch: in-flight work stays bounded while another batch lands');
+  const jobI = (await api(PORT1, 'POST', '/jobs', { start: 1, end: 120 })).body;
+  const wi = runWorker('wi1', PORT1, {
+    jobId: jobI.job.id,
+    steps: [
+      { claim: { leaseMs: 30000 } },
+      { dropSubmits: 1 }, // first submission stalls, not (yet) effective
+      { submitAll: true },
+      { release: true },
+    ],
+    extraArgs: ['--batch-size', '25', '--max-inflight', '2', '--stall-timeout-ms', '4000'],
+  });
+  const wiDone = wi.done;
+  // Within the stall window the first batch has not taken effect, yet later
+  // batches under the same lease have already confirmed other ranges.
+  const stallSeen = await waitFor('a later batch confirmed while the first one is stuck',
+    async () => (await jobView(PORT1, jobI.job.id)).confirmedCount >= 26, 3000);
+  const viewImid = await jobView(PORT1, jobI.job.id);
+  check('while the first batch is stuck, later batches confirm other ranges under one lease',
+    stallSeen && viewImid.confirmedRanges.some(([a, b]: number[]) => b > 25),
+    `confirmed=${viewImid.confirmedCount} ${JSON.stringify(viewImid.confirmedRanges)}`);
+  const wir = await wiDone;
+  const viewI = await jobView(PORT1, jobI.job.id);
+  check('the stalled batch\'s tiles were filled in by the same worker afterwards',
+    wir.code === 0 && viewI.complete === true && JSON.stringify(viewI.confirmedRanges) === '[[1,120]]',
+    JSON.stringify(viewI.confirmedRanges));
+  check('in-flight work had a fixed ceiling throughout (pipeline cap logged)',
+    /inflight=2 cap=2/.test(wir.output));
+
+  // ============================================================== Phase J ==
+  banner('Phase J — scheduling interleaving across split / return / restart with lease handover');
+  const jobJ = (await api(PORT1, 'POST', '/jobs', { start: 1, end: 120 })).body;
+  const claimJ = await api(PORT1, 'POST', '/claims', { workerId: 'wj1', jobId: jobJ.job.id, leaseMs: 1500 });
+  const segJ = claimJ.body.segment.id;
+  const tokJ = claimJ.body.token;
+  // wj1 confirms a scattered set while its short lease is live.
+  await sprinkleConfirmations(PORT1, segJ, tokJ, [1, 2, 3, 30, 31, 32, 60, 61, 62, 90, 91, 92], 'j1');
+  const splitJ = await api(PORT1, 'POST', `/segments/${segJ}/splits`, { fromTile: 41 }, true);
+  check('split out the unconfirmed tail while the head lease runs', splitJ.status === 201 && splitJ.body.spawned.start === 41,
+    JSON.stringify(splitJ.body));
+
+  // Lease the available tail directly (claims prefer never-claimed portions),
+  // then wait for the head lease to expire so the next claim is a handover.
+  await sleep(1800);
+  const claimTail = await api(PORT1, 'POST', '/claims', { workerId: 'wj3', jobId: jobJ.job.id, leaseMs: 120000 });
+  check('tail portion claimed while the expired head waits for a handover',
+    claimTail.status === 201 && claimTail.body.takeover === false && claimTail.body.segment.start === 41,
+    JSON.stringify(claimTail.body));
+
+  const wj2 = runWorker('wj2', PORT1, {
+    jobId: jobJ.job.id,
+    steps: [{ claim: { leaseMs: 120000 } }, { waitFile: join(RUN, 'resumeJ') }, { submitAll: true }, { release: true }],
+  });
+  const takeover = await waitFor('wj2 took over the expired head lease', async () => {
+    const v = await jobView(PORT1, jobJ.job.id);
+    return v.segments.some((s: any) => s.id === segJ && s.owner === 'wj2');
+  });
+  check('expired head lease handed over to another worker (epoch bumped)', takeover
+    && (await jobView(PORT1, jobJ.job.id)).segments.find((s: any) => s.id === segJ).epoch === 2);
+  const staleJ = await api(PORT1, 'POST', `/segments/${segJ}/submissions`,
+    { token: tokJ, batchId: 'j-old', results: resultsFor(4, 5) });
+  check('old worker\'s token is rejected after handover (403 STALE_TOKEN)',
+    staleJ.status === 403 && staleJ.body.error === 'STALE_TOKEN');
+
+  // The tail is worked on under its own token, then returned to the new holder.
+  const tailSubJ = await api(PORT1, 'POST', `/segments/${claimTail.body.segment.id}/submissions`,
+    { token: claimTail.body.token, batchId: 'j-tail', results: resultsFor(41, 70) });
+  check('tail worker confirmed part of the split-out remainder',
+    tailSubJ.status === 200 && tailSubJ.body.outcome.confirmed.length + tailSubJ.body.outcome.alreadyConfirmed.length === 30,
+    JSON.stringify(tailSubJ.body.outcome));
+  const retJ = await api(PORT1, 'POST', `/segments/${claimTail.body.segment.id}/return-to-front`, {}, true);
+  check('tail remainder returned to the still-valid front lease (now [1,120])',
+    retJ.status === 200 && retJ.body.front.start === 1 && retJ.body.front.end === 120, JSON.stringify(retJ.body));
+
+  // Confirmations and batch receipts recorded before the handover/split survive.
+  const viewJpre = await jobView(PORT1, jobJ.job.id);
+  check('earlier confirmations and the tail worker\'s results are kept',
+    viewJpre.confirmedCount === 12 + 27
+    && viewJpre.confirmedRanges.some(([a, b]: number[]) => a <= 2 && b >= 2)
+    && viewJpre.confirmedRanges.some(([a, b]: number[]) => a === 41 && b >= 70),
+    JSON.stringify(viewJpre.confirmedRanges));
+  const receiptJ = await api(PORT1, 'POST', `/segments/${segJ}/submissions`,
+    { token: 'stale-after-restart', batchId: 'j1-1', results: resultsFor(1, 1) });
+  check('batch receipt is retained (replay) after lease handover/split, even under a stale token',
+    receiptJ.status === 200 && receiptJ.body.replay === true && receiptJ.body.outcome.confirmed.length === 1,
+    JSON.stringify(receiptJ.body));
+
+  // A full service restart happens while wj2 holds its lease; the worker keeps
+  // working under its pre-restart token and fills the gaps it now covers.
+  s1.kill('SIGKILL');
+  await sleep(400);
+  const s1c = startServer('S1', PORT1, join(RUN, 's1'), 10, 15000);
+  await waitHealthy(PORT1, s1c);
+  const viewJrestart = await jobView(PORT1, jobJ.job.id);
+  check('after restart the front lease and its confirmations are recovered',
+    viewJrestart.segments.some((s: any) => s.id === segJ && s.owner === 'wj2' && s.state === 'leased')
+    && viewJrestart.confirmedCount >= 12 + 27,
+    JSON.stringify(viewJrestart.segments));
+  writeFileSync(join(RUN, 'resumeJ'), 'go');
+  const wj2r = await wj2.done;
+  const viewJ = await jobView(PORT1, jobJ.job.id);
+  check('wj2 fills every gap of the current assignment from its own cursor and finishes',
+    wj2r.code === 0 && viewJ.complete === true && JSON.stringify(viewJ.confirmedRanges) === '[[1,120]]',
+    JSON.stringify(viewJ.confirmedRanges));
+  check('full-range confirmation is required for completion (no partial marks)', viewJ.confirmedCount === 120);
 
   // ============================================================== summary ==
   const dt = ((Date.now() - t0) / 1000).toFixed(1);

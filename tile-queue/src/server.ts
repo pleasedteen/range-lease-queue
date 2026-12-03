@@ -7,6 +7,7 @@
 //   LEASE_MS       default lease duration      (default 30000)
 //   MAX_LEASE_MS   max lease a worker may ask  (default 300000)
 //   SCHEDULER_KEY  shared key for scheduler ops (default "dev-scheduler-key")
+//   TODO_PAGE_RANGES  max pending ranges per claim/segment page (default 256)
 //
 // All handlers mutate state synchronously once the request body is parsed, so
 // submissions, splits and returns are settled strictly in the order they take
@@ -27,6 +28,7 @@ const cfg = {
   maxLeaseMs: Number(env.MAX_LEASE_MS ?? 300_000),
   schedulerKey: env.SCHEDULER_KEY ?? 'dev-scheduler-key',
   maxBatchSize: Number(env.MAX_BATCH_SIZE ?? 2000),
+  todoPageRanges: Number(env.TODO_PAGE_RANGES ?? 256),
 };
 
 const fixture = loadFixture(cfg.fixturePath);
@@ -35,6 +37,7 @@ const store = new Store(cfg.dataDir, {
   defaultLeaseMs: cfg.defaultLeaseMs,
   maxLeaseMs: cfg.maxLeaseMs,
   maxBatchSize: cfg.maxBatchSize,
+  todoPageRanges: cfg.todoPageRanges,
   expected: (tile) => expectedValue(fixture, tile),
 });
 
@@ -105,15 +108,18 @@ const server = createServer(async (req, res) => {
 
     // -- claims -------------------------------------------------------------
     if (method === 'POST' && path === '/claims') {
-      const body = (await readBody(req)) as { workerId?: string; jobId?: string; leaseMs?: number };
+      const body = (await readBody(req)) as { workerId?: string; jobId?: string; leaseMs?: number; from?: number };
       if (!body.workerId || typeof body.workerId !== 'string') {
         return send(res, 400, { error: 'BAD_BODY', message: 'workerId is required' });
       }
-      const out = store.claim(body.workerId, body.jobId, body.leaseMs);
+      const out = store.claim(body.workerId, body.jobId, body.leaseMs,
+        body.from === undefined ? undefined : Number(body.from));
       if (!out.ok) return send(res, out.status, out);
+      const todoCount = out.todoRanges.reduce((n, [a, b]) => n + (b - a + 1), 0);
       console.log(
         `[svc] ${body.workerId} ${out.takeover ? 'took over' : 'claimed'} seg ${out.segment.id.slice(0, 8)} ` +
-        `[${out.segment.start}, ${out.segment.end}] epoch=${out.segment.epoch}`,
+        `[${out.segment.start}, ${out.segment.end}] epoch=${out.segment.epoch} todo=${todoCount}` +
+        ` cursor=${out.todoCursor ?? '-'}`,
       );
       return send(res, 201, out);
     }
@@ -121,7 +127,9 @@ const server = createServer(async (req, res) => {
     // -- segments -----------------------------------------------------------
     m = path.match(/^\/segments\/([0-9a-f-]+)$/);
     if (method === 'GET' && m) {
-      const view = store.segmentView(m[1], url.searchParams.get('token') ?? undefined);
+      const fromParam = url.searchParams.get('from');
+      const view = store.segmentView(m[1], url.searchParams.get('token') ?? undefined,
+        fromParam === null ? undefined : Number(fromParam));
       return view ? send(res, 200, view) : send(res, 404, { error: 'UNKNOWN_SEGMENT' });
     }
     m = path.match(/^\/segments\/([0-9a-f-]+)\/submissions$/);
