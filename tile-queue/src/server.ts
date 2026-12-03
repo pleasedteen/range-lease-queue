@@ -13,8 +13,9 @@
 // effect. Every mutation is persisted before the response is sent.
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { resolve } from 'node:path';
-import { loadFixture, expectedValue } from './fixture.ts';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { resolve, join } from 'node:path';
+import { loadFixture, expectedValue, fixtureVersion, isSafeVersion, type Fixture } from './fixture.ts';
 import { Store } from './model.ts';
 
 const env = process.env;
@@ -29,13 +30,47 @@ const cfg = {
   maxBatchSize: Number(env.MAX_BATCH_SIZE ?? 2000),
 };
 
-const fixture = loadFixture(cfg.fixturePath);
+// --- fixture generations -----------------------------------------------------
+// The booted fixture is "current": new jobs are stamped with its version and
+// verified against it. It is archived in the data directory so that after the
+// service is restarted with a *newer* fixture, jobs from the old generation
+// keep verifying against their original values -- and workers that only hold
+// the newest file can fetch the old generation from the service.
+const currentFixture = loadFixture(cfg.fixturePath);
+const currentVersion = fixtureVersion(currentFixture);
+const fixtureDir = join(cfg.dataDir, 'fixtures');
+mkdirSync(fixtureDir, { recursive: true });
+const archivePath = (version: string) => join(fixtureDir, `${version}.json`);
+writeFileSync(archivePath(currentVersion), JSON.stringify(currentFixture, null, 2));
+
+const fixtureCache = new Map<string, Fixture>([[currentVersion, currentFixture]]);
+
+/** Load a generation lazily from the archive; one parse per version, cached. */
+function fixtureFor(version: string): Fixture | null {
+  const hit = fixtureCache.get(version);
+  if (hit) return hit;
+  if (!isSafeVersion(version)) return null;
+  const path = archivePath(version);
+  if (!existsSync(path)) return null;
+  try {
+    const fx = loadFixture(path);
+    fixtureCache.set(version, fx);
+    return fx;
+  } catch {
+    return null;
+  }
+}
+
 const store = new Store(cfg.dataDir, {
   maxSegments: cfg.maxSegments,
   defaultLeaseMs: cfg.defaultLeaseMs,
   maxLeaseMs: cfg.maxLeaseMs,
   maxBatchSize: cfg.maxBatchSize,
-  expected: (tile) => expectedValue(fixture, tile),
+  currentFixtureVersion: currentVersion,
+  expected: (tile, version) => {
+    const fx = fixtureFor(version);
+    return fx ? expectedValue(fx, tile) : null;
+  },
 });
 
 function send(res: ServerResponse, status: number, body: unknown): void {
@@ -82,6 +117,24 @@ const server = createServer(async (req, res) => {
     }
     if (method === 'GET' && path === '/stats') {
       return send(res, 200, { ...store.stats(), uptimeMs: Date.now() - startedAt });
+    }
+
+    // -- fixture generations -------------------------------------------------
+    if (method === 'GET' && path === '/fixtures/current') {
+      return send(res, 200, {
+        version: currentVersion,
+        seed: currentFixture.seed,
+        overrideCount: Object.keys(currentFixture.overrides).length,
+      });
+    }
+    {
+      const mFx = path.match(/^\/fixtures\/([^/]+)$/);
+      if (method === 'GET' && mFx) {
+        const version = decodeURIComponent(mFx[1]);
+        const fx = fixtureFor(version);
+        if (!fx) return send(res, 404, { error: 'FIXTURE_UNAVAILABLE', message: `no archived fixture generation ${version}` });
+        return send(res, 200, { ...fx, version });
+      }
     }
 
     // -- jobs ---------------------------------------------------------------
@@ -197,6 +250,7 @@ server.on('error', (e) => {
 server.listen(cfg.port, () => {
   console.log(
     `[svc] tile-validation queue listening on :${cfg.port}  data=${cfg.dataDir}  ` +
-    `maxSegments=${cfg.maxSegments} leaseMs=${cfg.defaultLeaseMs} fixture=${cfg.fixturePath}`,
+    `maxSegments=${cfg.maxSegments} leaseMs=${cfg.defaultLeaseMs} ` +
+    `fixture=${cfg.fixturePath} version=${currentVersion}`,
   );
 });

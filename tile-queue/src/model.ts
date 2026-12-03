@@ -32,6 +32,8 @@ export interface Job {
   id: string;
   start: number;
   end: number;
+  /** fixture generation this job is verified against for its whole lifetime */
+  fixtureVersion: string;
   createdAt: number;
   completedAt: number | null;
 }
@@ -52,7 +54,7 @@ export interface Segment {
 
 export interface RejectedTile {
   tile: number;
-  reason: 'INVALID_TILE' | 'NOT_COVERED' | 'MISMATCH';
+  reason: 'INVALID_TILE' | 'NOT_COVERED' | 'MISMATCH' | 'FIXTURE_UNAVAILABLE';
 }
 
 export interface BatchOutcome {
@@ -165,7 +167,10 @@ export interface StoreConfig {
   defaultLeaseMs: number;
   maxLeaseMs: number;
   maxBatchSize: number;
-  expected: (tile: number) => string; // fixture verifier
+  /** fixture generation stamped onto jobs created by this process */
+  currentFixtureVersion: string;
+  /** per-generation verifier; returns null if that generation is unavailable */
+  expected: (tile: number, fixtureVersion: string) => string | null;
 }
 
 export type ApiError = { ok: false; error: string; status: number; message: string };
@@ -189,6 +194,18 @@ export class Store {
     this.file = join(dir, 'state.json');
     if (existsSync(this.file)) {
       this.state = JSON.parse(readFileSync(this.file, 'utf8')) as State;
+      // Durable state written before fixture versioning carries no stamp:
+      // those jobs were created under the fixture the process boots with, so
+      // adopt the current generation. Persisted once so a later upgrade of
+      // the fixture cannot re-stamp them.
+      let migrated = false;
+      for (const job of Object.values(this.state.jobs)) {
+        if (typeof (job as Job).fixtureVersion !== 'string') {
+          job.fixtureVersion = cfg.currentFixtureVersion;
+          migrated = true;
+        }
+      }
+      if (migrated) this.save();
     } else {
       this.state = { jobs: {}, segments: {}, confirmed: {}, batches: {} };
       this.save();
@@ -228,7 +245,11 @@ export class Store {
       return err(409, 'QUEUE_FULL', `queue holds the maximum of ${this.cfg.maxSegments} portions; new jobs are rejected until some work completes or is returned`);
     }
     const now = Date.now();
-    const job: Job = { id: randomUUID(), start, end, createdAt: now, completedAt: null };
+    const job: Job = {
+      id: randomUUID(), start, end,
+      fixtureVersion: this.cfg.currentFixtureVersion,
+      createdAt: now, completedAt: null,
+    };
     const seg: Segment = {
       id: randomUUID(), jobId: job.id, start, end,
       state: 'available', owner: null, epoch: 0, token: null, expiresAt: null,
@@ -263,16 +284,17 @@ export class Store {
     const job = this.state.jobs[jobId];
     if (!job || !Number.isInteger(tile)) return null;
     const confirmed = isCovered(this.confirmedOf(jobId), tile);
+    const value = confirmed ? this.cfg.expected(tile, job.fixtureVersion) : null;
     return {
-      jobId, tile, confirmed,
-      value: confirmed ? this.cfg.expected(tile) : null,
+      jobId, tile, confirmed, fixtureVersion: job.fixtureVersion,
+      value, // null when unconfirmed, or when the generation's fixture is no longer available
     };
   }
 
   // ------------------------------------------------------------ claims ----
 
   claim(workerId: string, jobId: string | undefined, leaseMs: number | undefined):
-    Result<{ segment: Segment; token: string; todoRanges: Range[]; takeover: boolean }> {
+    Result<{ segment: Segment; token: string; todoRanges: Range[]; takeover: boolean; fixtureVersion: string }> {
     const now = Date.now();
     const lease = Math.max(100, Math.min(leaseMs ?? this.cfg.defaultLeaseMs, this.cfg.maxLeaseMs));
     const jobCreated = (s: Segment) => this.state.jobs[s.jobId]?.createdAt ?? 0;
@@ -293,12 +315,14 @@ export class Store {
     pick.token = randomUUID();
     pick.expiresAt = now + lease;
     this.save();
+    const fxVersion = this.state.jobs[pick.jobId]!.fixtureVersion;
     return {
       ok: true,
       segment: pick,
       token: pick.token,
       todoRanges: subtractRanges(this.confirmedOf(pick.jobId), pick.start, pick.end),
       takeover,
+      fixtureVersion: fxVersion,
     };
   }
 
@@ -309,6 +333,7 @@ export class Store {
     return {
       id: seg.id, jobId: seg.jobId, start: seg.start, end: seg.end,
       state: seg.state, owner: seg.owner, epoch: seg.epoch, expiresAt: seg.expiresAt,
+      fixtureVersion: this.state.jobs[seg.jobId]?.fixtureVersion,
       tokenValid: token !== undefined && seg.state === 'leased' && seg.token === token,
       leaseValid: seg.state === 'leased' && (seg.expiresAt ?? 0) > now,
       todoRanges: subtractRanges(this.confirmedOf(seg.jobId), seg.start, seg.end),
@@ -376,7 +401,14 @@ export class Store {
         outcome.rejected.push({ tile: t, reason: 'NOT_COVERED' });
         continue;
       }
-      if (typeof r.value !== 'string' || r.value !== this.cfg.expected(t)) {
+      // The job is always verified against the fixture generation it was
+      // created with, even if the service now runs a newer fixture.
+      const expected = this.cfg.expected(t, job.fixtureVersion);
+      if (expected === null) {
+        outcome.rejected.push({ tile: t, reason: 'FIXTURE_UNAVAILABLE' });
+        continue;
+      }
+      if (typeof r.value !== 'string' || r.value !== expected) {
         outcome.rejected.push({ tile: t, reason: 'MISMATCH' });
         continue;
       }

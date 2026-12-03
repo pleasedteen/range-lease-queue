@@ -1,0 +1,9 @@
+{
+  "version": "project-fixture-v2",
+  "seed": "renderfarm-project-seed-v2",
+  "overrides": {
+    "7": "0ddba00000000007",
+    "42": "0ddba0000000002a",
+    "1000000000": "0ddba00000003e8"
+  }
+}

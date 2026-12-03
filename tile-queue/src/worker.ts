@@ -11,7 +11,9 @@
 // With no --steps the worker runs its default loop: claim -> submit everything
 // -> release, until the queue reports NO_WORK. For scripted scenarios a JSON
 // list of steps can be supplied:
-//   {"claim": {}}                 claim one portion (optional leaseMs/jobId)
+//   {"claim": {}}                 claim one portion (optional leaseMs/jobId;
+//                                 jobIdFile reads the id at run time,
+//                                 continueOnNoWork keeps going on NO_WORK)
 //   {"submitN": 10}               submit the next N unconfirmed tiles
 //   {"submitAll": true}           submit every unconfirmed tile in the portion
 //   {"expectStatus": 403}         (on submitN/staleSubmit) require this HTTP status
@@ -22,10 +24,10 @@
 //   {"release": true}             hand the portion back as available
 //   {"loop": true}                claim/submit/release until NO_WORK
 
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { loadFixture, expectedValue, type Fixture } from './fixture.ts';
+import { loadFixture, expectedValue, fixtureVersion, type Fixture } from './fixture.ts';
 import type { Range } from './model.ts';
 
 // ---------------------------------------------------------------- args -----
@@ -120,25 +122,97 @@ interface Lease {
   start: number;
   end: number;
   todo: Range[];
+  /** fixture generation this portion's job is pinned to */
+  fixtureVersion: string;
+}
+
+/**
+ * Registry of fixture generations known to this worker. The local fixture
+ * passed via --fixture seeds it; further generations are fetched from the
+ * service on demand. A generation is downloaded at most once and reused for
+ * every later claim that needs the same version, so copies never grow with
+ * the number of jobs.
+ */
+class FixtureRegistry {
+  private readonly fixtures = new Map<string, Fixture>();
+  readonly downloads: string[] = [];
+
+  constructor(localFixture: Fixture) {
+    this.fixtures.set(fixtureVersion(localFixture), localFixture);
+  }
+
+  get size(): number {
+    return this.fixtures.size;
+  }
+
+  has(version: string): boolean {
+    return this.fixtures.has(version);
+  }
+
+  get(version: string): Fixture {
+    const fx = this.fixtures.get(version);
+    if (!fx) throw new Error(`fixture generation ${version} not loaded`);
+    return fx;
+  }
+
+  /** Ensure the generation is available locally, fetching it once if needed. */
+  async ensure(version: string): Promise<Fixture> {
+    const existing = this.fixtures.get(version);
+    if (existing) return existing;
+    const res = await fetch(`${SERVER}/fixtures/${encodeURIComponent(version)}`);
+    if (!res.ok) throw new Error(`fixture ${version} unavailable from service: HTTP ${res.status}`);
+    const body = (await res.json()) as Fixture & { version?: string };
+    const fx: Fixture = { seed: body.seed, overrides: body.overrides ?? {}, version: body.version ?? version };
+    if (fixtureVersion(fx) !== version) {
+      throw new Error(`service returned fixture whose content does not match version ${version}`);
+    }
+    this.fixtures.set(version, fx);
+    this.downloads.push(version);
+    return fx;
+  }
 }
 
 class Worker {
-  readonly fixture: Fixture = loadFixture(FIXTURE_PATH);
-  /** locally computed results, reusable across re-claims ("新归属复用") */
-  readonly cache = new Map<number, string>();
+  readonly fixtures: FixtureRegistry;
+  /**
+   * Locally computed results, reusable across re-claims. Keyed by
+   * fixture version *and* tile, so the same tile number under two fixture
+   * generations keeps two isolated values.
+   */
+  readonly cache = new Map<string, string>();
   lease: Lease | null = null;
   prevToken: string | null = null;
   /** per-process run id + monotonic sequence => unique, retry-safe batch ids */
   readonly runId = randomUUID().slice(0, 8);
   batchSeq = 0;
 
+  constructor(localFixture: Fixture) {
+    this.fixtures = new FixtureRegistry(localFixture);
+  }
+
   valueFor(tile: number): string {
-    let v = this.cache.get(tile);
+    const l = this.lease;
+    if (!l) throw new Error('no active claim');
+    const key = `${l.fixtureVersion}:${tile}`;
+    let v = this.cache.get(key);
     if (v === undefined) {
-      v = expectedValue(this.fixture, tile);
-      this.cache.set(tile, v);
+      v = expectedValue(this.fixtures.get(l.fixtureVersion), tile);
+      this.cache.set(key, v);
     }
     return v;
+  }
+
+  /** how many cached values belong to one fixture generation */
+  cacheSize(version: string): number {
+    const prefix = `${version}:`;
+    let n = 0;
+    for (const key of this.cache.keys()) if (key.startsWith(prefix)) n++;
+    return n;
+  }
+
+  /** fixture versions this process had to download (vs reuse from local/registry) */
+  get downloads(): string[] {
+    return this.fixtures.downloads;
   }
 
   async claim(overrides: { leaseMs?: number; jobId?: string } = {}): Promise<boolean> {
@@ -152,6 +226,9 @@ class Worker {
       return false;
     }
     if (status !== 201) throw new Error(`claim failed: ${status} ${JSON.stringify(body)}`);
+    const fxVersion: string = body.fixtureVersion;
+    const fetched = !this.fixtures.has(fxVersion);
+    await this.fixtures.ensure(fxVersion); // download this generation once, reuse afterwards
     if (this.lease) this.prevToken = this.lease.token;
     this.lease = {
       segmentId: body.segment.id,
@@ -159,11 +236,13 @@ class Worker {
       start: body.segment.start,
       end: body.segment.end,
       todo: body.todoRanges,
+      fixtureVersion: fxVersion,
     };
     const todoCount = body.todoRanges.reduce((n: number, [a, b]: Range) => n + (b - a + 1), 0);
     log(
       `${body.takeover ? 'took over' : 'claimed'} seg ${body.segment.id.slice(0, 8)} ` +
-      `[${body.segment.start}, ${body.segment.end}] epoch=${body.segment.epoch} todo=${todoCount}`,
+      `[${body.segment.start}, ${body.segment.end}] epoch=${body.segment.epoch} todo=${todoCount} ` +
+      `fixture=${fxVersion.slice(0, 8)}${fetched ? ' (downloaded)' : ' (reused)'}`,
     );
     return true;
   }
@@ -209,7 +288,7 @@ class Worker {
       if (status === 403) throw new LeaseLost(status, body?.error ?? 'FORBIDDEN');
       if (status !== 200) throw new Error(`submit failed: ${status} ${JSON.stringify(body)}`);
       const o = body.outcome;
-      const cached = chunk.filter((t) => this.cache.has(t)).length;
+      const cached = chunk.filter((t) => this.cache.has(`${l.fixtureVersion}:${t}`)).length;
       log(
         `batch ${batchId} ${body.replay ? '(replay) ' : ''}confirmed=${o.confirmed.length} ` +
         `already=${o.alreadyConfirmed.length} rejected=${o.rejected.length} cached=${cached}`,
@@ -228,7 +307,7 @@ class Worker {
       for (let t = a; t <= b && count < n; t++, count++) this.valueFor(t);
       if (count >= n) break;
     }
-    log(`precomputed ${count} tiles (cache=${this.cache.size})`);
+    log(`precomputed ${count} tiles (cache=${this.cacheSize(l.fixtureVersion)} for ${l.fixtureVersion.slice(0, 8)}, generations=${this.fixtures.size})`);
   }
 
   async submitN(n: number, opts: { expectStatus?: number } = {}): Promise<void> {
@@ -256,9 +335,11 @@ class Worker {
     l.start = body.start;
     l.end = body.end;
     l.todo = body.todoRanges;
+    if (typeof body.fixtureVersion === 'string') l.fixtureVersion = body.fixtureVersion;
     log(
       `requery seg ${l.segmentId.slice(0, 8)} -> [${body.start}, ${body.end}] state=${body.state} ` +
-      `tokenValid=${body.tokenValid} leaseValid=${body.leaseValid} todo=${body.todoRanges.reduce((n: number, [a, b]: Range) => n + (b - a + 1), 0)}`,
+      `tokenValid=${body.tokenValid} leaseValid=${body.leaseValid} fixture=${l.fixtureVersion.slice(0, 8)} ` +
+      `todo=${body.todoRanges.reduce((n: number, [a, b]: Range) => n + (b - a + 1), 0)}`,
     );
   }
 
@@ -324,8 +405,16 @@ async function waitForFile(path: string, timeoutMs: number): Promise<void> {
 async function runSteps(worker: Worker, steps: any[]): Promise<void> {
   for (const step of steps) {
     if ('claim' in step) {
-      const ok = await worker.claim(typeof step.claim === 'object' ? step.claim : {});
-      if (!ok) return;
+      const opts = typeof step.claim === 'object' ? { ...step.claim } : {};
+      // A job id that only becomes known after the worker started (e.g. a job
+      // created while the worker waits across a service restart) can be read
+      // from a file when the step actually runs.
+      if (typeof opts.jobIdFile === 'string') {
+        opts.jobId = readFileSync(opts.jobIdFile, 'utf8').trim();
+        delete opts.jobIdFile;
+      }
+      const ok = await worker.claim(opts);
+      if (!ok && !step.continueOnNoWork) return;
     } else if ('submitN' in step) {
       await worker.submitN(Number(step.submitN), { expectStatus: step.expectStatus });
     } else if ('computeN' in step) {
@@ -360,9 +449,16 @@ async function main(): Promise<void> {
   } else {
     steps = [{ loop: true }];
   }
-  const worker = new Worker();
+  const localFixture = loadFixture(FIXTURE_PATH);
+  const worker = new Worker(localFixture);
   await runSteps(worker, steps);
-  log('done');
+  const perVersion = [...new Set(
+    [...worker.cache.keys()].map((k) => k.split(':')[0]),
+  )].map((v) => `${v.slice(0, 8)}=${worker.cacheSize(v)}`).join(' ');
+  log(
+    `done  fixtureGenerations=${worker.fixtures.size} downloads=${worker.downloads.length} ` +
+    `downloaded=[${worker.downloads.map((v) => v.slice(0, 8)).join(',')}] cachePerVersion={${perVersion}}`,
+  );
 }
 
 main().then(

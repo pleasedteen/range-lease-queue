@@ -3,16 +3,20 @@
 // readable report. Run with: npm test   (budget: well under 80 s)
 
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadFixture, expectedValue } from '../src/fixture.ts';
+import { loadFixture, expectedValue, fixtureVersion } from '../src/fixture.ts';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const RUN = join(ROOT, 'test', '.run');
 const FIXTURE = join(ROOT, 'fixtures', 'project-fixture.json');
+const FIXTURE_V2 = join(ROOT, 'fixtures', 'project-fixture-v2.json');
 const SCHED_KEY = 'e2e-scheduler-key';
 const fx = loadFixture(FIXTURE);
+const fxV2 = loadFixture(FIXTURE_V2);
+const V1 = fixtureVersion(fx);
+const V2 = fixtureVersion(fxV2);
 
 const PORT1 = 18100 + Math.floor(Math.random() * 400);
 const PORT2 = PORT1 + 500;
@@ -99,7 +103,7 @@ process.on('SIGTERM', () => {
   process.exit(143);
 });
 
-function startServer(name: string, port: number, dataDir: string, maxSegments: number, leaseMs: number): ChildProcess {
+function startServer(name: string, port: number, dataDir: string, maxSegments: number, leaseMs: number, fixturePath = FIXTURE): ChildProcess {
   const proc = spawn(
     process.execPath,
     ['--disable-warning=ExperimentalWarning', join(ROOT, 'src', 'server.ts')],
@@ -113,7 +117,7 @@ function startServer(name: string, port: number, dataDir: string, maxSegments: n
         LEASE_MS: String(leaseMs),
         MAX_LEASE_MS: '120000',
         SCHEDULER_KEY: SCHED_KEY,
-        FIXTURE_PATH: FIXTURE,
+        FIXTURE_PATH: fixturePath,
       },
     },
   );
@@ -146,15 +150,20 @@ interface WorkerHandle {
   done: Promise<{ code: number | null; output: string }>;
 }
 
-function runWorker(name: string, port: number, opts: { jobId?: string; steps: unknown[] }): WorkerHandle {
+function runWorker(name: string, port: number, opts: { jobId?: string; steps: unknown[]; fixture?: string; stepsFile?: string }): WorkerHandle {
   const args = [
     '--disable-warning=ExperimentalWarning',
     join(ROOT, 'src', 'worker.ts'),
     '--server', `http://127.0.0.1:${port}`,
     '--worker-id', name,
-    '--fixture', FIXTURE,
-    '--steps', JSON.stringify(opts.steps),
+    '--fixture', opts.fixture ?? FIXTURE,
   ];
+  if (opts.stepsFile) {
+    writeFileSync(opts.stepsFile, JSON.stringify(opts.steps));
+    args.push('--steps', `@${opts.stepsFile}`);
+  } else {
+    args.push('--steps', JSON.stringify(opts.steps));
+  }
   if (opts.jobId) args.push('--job-id', opts.jobId);
   const proc = spawn(process.execPath, args, { cwd: ROOT });
   children.add(proc);
@@ -195,7 +204,7 @@ async function main(): Promise<void> {
 
   // Server S1: main scenario server. 15 s default lease so "slow" workers
   // stay valid while stalled; per-claim short leases drive the expiry tests.
-  const s1 = startServer('S1', PORT1, join(RUN, 's1'), 10, 15000);
+  const s1 = startServer('S1', PORT1, join(RUN, 's1'), 12, 15000);
   await waitHealthy(PORT1, s1);
   console.log(`· S1 up on :${PORT1} (maxSegments=10, leaseMs=15000)`);
 
@@ -346,7 +355,7 @@ async function main(): Promise<void> {
 
   s1.kill('SIGKILL');
   await sleep(400);
-  const s1b = startServer('S1', PORT1, join(RUN, 's1'), 10, 15000); // same data dir
+  const s1b = startServer('S1', PORT1, join(RUN, 's1'), 12, 15000); // same data dir
   await waitHealthy(PORT1, s1b);
   console.log('· S1 restarted on the same data dir');
 
@@ -441,6 +450,206 @@ async function main(): Promise<void> {
   check('job G complete with the full range confirmed', viewG.complete === true && JSON.stringify(viewG.confirmedRanges) === '[[1,300]]');
   const statsFinal = await api(PORT1, 'GET', '/stats');
   check('completed portions released their slots', statsFinal.body.segmentsUsed <= 8, JSON.stringify(statsFinal.body));
+
+  // ============================================================== Phase H ==
+  banner('Phase H — fixture generations: restart with a new fixture, one worker mixes both');
+
+  // First finish the small leftovers of earlier V1 jobs so segment slots stay
+  // well under the cap. The billion-tile job's portions are intentionally left
+  // open; all Phase H claims are job-scoped so no worker ever touches them.
+  const sweep = runWorker('wsweep', PORT1, {
+    steps: [
+      { claim: { jobId: jobA2.job.id } }, { submitAll: true }, { release: true },
+      { claim: { jobId: jobC.job.id } }, { submitAll: true }, { release: true },
+    ],
+  });
+  const sweepDone = await sweep.done;
+  check('pre-swap leftovers cleared under V1', sweepDone.code === 0);
+
+  // S1 still runs the original fixture (V1). Create two V1 jobs: one kept
+  // leased across the restart, one split so the tail needs a post-restart claim.
+  const cur1 = await api(PORT1, 'GET', '/fixtures/current');
+  check('service reports the current fixture generation', cur1.status === 200 && cur1.body.version === V1, JSON.stringify(cur1.body));
+
+  const jobH1 = (await api(PORT1, 'POST', '/jobs', { start: 1, end: 80 })).body;
+  const jobH2 = (await api(PORT1, 'POST', '/jobs', { start: 1, end: 60 })).body;
+  const jobH4 = (await api(PORT1, 'POST', '/jobs', { start: 1, end: 25 })).body;
+  check('V1 jobs are stamped with the V1 fixture version',
+    jobH1.job.fixtureVersion === V1 && jobH2.job.fixtureVersion === V1 && jobH4.job.fixtureVersion === V1,
+    JSON.stringify(jobH1.job));
+  const splitH = await api(PORT1, 'POST', `/segments/${jobH2.segment.id}/splits`, { fromTile: 31 }, true);
+  check('V1 job split into two portions', splitH.status === 201 && splitH.body.spawned.start === 31);
+  const segH2tail = splitH.body.spawned.id;
+
+  // The SAME default worker that ran earlier phases: holds a V1 lease open
+  // across the restart (unexpired), then works a V2 job in the same process.
+  // The V2 job does not exist yet when this worker starts, so its post-restart
+  // claim reads the job id from a file at run time.
+  const jobH3IdFile = join(RUN, 'jobH3.id');
+  const wmix = runWorker('wmix', PORT1, {
+    jobId: jobH1.job.id,
+    steps: [
+      { claim: { leaseMs: 60000 } },
+      { submitN: 20 }, // confirms 1..20 of jobH1 under V1 before the restart
+      { waitFile: join(RUN, 'resumeH') },
+      { submitAll: true }, // pre-restart token must still work after the restart
+      { release: true },
+      { claim: { jobIdFile: jobH3IdFile } }, // V2 job id read when this step runs
+      { submitAll: true },
+      { release: true },
+    ],
+  });
+  await waitFor('wmix confirmed jobH1 1..20 (V1)', async () => (await jobView(PORT1, jobH1.job.id)).confirmedCount === 20);
+
+  // Restart S1 on the SAME data dir, this time booting the V2 fixture: new
+  // jobs use V2, existing jobs stay pinned to V1.
+  s1b.kill('SIGKILL');
+  await sleep(400);
+  const s1c = startServer('S1', PORT1, join(RUN, 's1'), 12, 15000, FIXTURE_V2);
+  await waitHealthy(PORT1, s1c);
+  console.log(`· S1 restarted with fixture V2 (${V2}) on the same data dir`);
+
+  const cur2 = await api(PORT1, 'GET', '/fixtures/current');
+  check('restarted service reports V2 as current', cur2.status === 200 && cur2.body.version === V2);
+  const archived = readdirSync(join(RUN, 's1', 'fixtures')).sort();
+  check('both fixture generations archived in the data dir (copies do not grow with job count)',
+    archived.length === 2 && archived.includes(`${V1}.json`) && archived.includes(`${V2}.json`),
+    JSON.stringify(archived));
+  const v1Served = await api(PORT1, 'GET', `/fixtures/${V1}`);
+  check('old generation is still served to workers that only hold the new file',
+    v1Served.status === 200 && v1Served.body.seed === fx.seed && v1Served.body.version === V1);
+  const vUnknown = await api(PORT1, 'GET', '/fixtures/no-such-generation');
+  check('unknown generation -> 404 FIXTURE_UNAVAILABLE',
+    vUnknown.status === 404 && vUnknown.body.error === 'FIXTURE_UNAVAILABLE');
+
+  const viewH1mid = await jobView(PORT1, jobH1.job.id);
+  const viewH2mid = await jobView(PORT1, jobH2.job.id);
+  check('old jobs keep their V1 pin after the fixture swap',
+    viewH1mid.fixtureVersion === V1 && viewH2mid.fixtureVersion === V1);
+  check('unexpired pre-restart lease survived the restart with its assignment',
+    viewH1mid.segments[0].state === 'leased' && viewH1mid.segments[0].owner === 'wmix');
+
+  // A second worker that only has V2 locally: it must fetch V1 from the
+  // service. It finishes the split head of jobH2, waits while the scheduler
+  // returns the tail to that front lease, requeries (its lease now covers the
+  // merged range), and completes the remainder -- then claims another V1 job,
+  // reusing the already-downloaded generation. Split/return/claim all inherit
+  // the owning job's fixture version.
+  const wnew = runWorker('wnew', PORT1, {
+    fixture: FIXTURE_V2,
+    steps: [
+      { claim: { jobId: jobH2.job.id } },
+      { submitAll: true }, // head [1,30]
+      { waitFile: join(RUN, 'mergeH') },
+      { requery: true }, // lease now covers the merged [1,60] again
+      { submitAll: true }, // tail 31..60 under the same V1 token + fixture
+      { release: true },
+      { claim: { jobId: jobH4.job.id } },
+      { submitAll: true }, // same V1 generation, second claim -> reused
+      { release: true },
+    ],
+  });
+  const waitHeadDone = waitFor('wnew finished the split head (1..30)',
+    async () => (await jobView(PORT1, jobH2.job.id)).confirmedCount === 30);
+  await waitHeadDone;
+  const mergeH = await api(PORT1, 'POST', `/segments/${segH2tail}/return-to-front`, {}, true);
+  check('return-to-front merges the tail into the front V1 lease and frees a slot',
+    mergeH.status === 200 && mergeH.body.front.end === 60, JSON.stringify(mergeH.body));
+  writeFileSync(join(RUN, 'mergeH'), 'go');
+
+  // Fresh V2 jobs, including a billion-tile one (interval-level as before).
+  const jobH3 = (await api(PORT1, 'POST', '/jobs', { start: 1, end: 45 })).body;
+  const jobHbig = (await api(PORT1, 'POST', '/jobs', { start: 1, end: 1_000_000_000 })).body;
+  check('new jobs are stamped V2 while old jobs stay V1',
+    jobH3.job.fixtureVersion === V2 && jobHbig.job.fixtureVersion === V2);
+  const splitBigH = await api(PORT1, 'POST', `/segments/${jobHbig.segment.id}/splits`, { fromTile: 500_000_000 }, true);
+  check('billion-tile V2 job still scheduled with interval records',
+    splitBigH.status === 201 && splitBigH.body.spawned.start === 500_000_000, JSON.stringify(splitBigH.body));
+
+  // Publish the V2 job id for wmix's run-time claim (it is still on waitFile).
+  writeFileSync(jobH3IdFile, jobH3.job.id);
+
+  const wnewDone = await wnew.done;
+  check('V2-only worker downloaded V1 from the service and worked V1 portions',
+    wnewDone.code === 0 && wnewDone.output.includes(`fixture=${V1.slice(0, 8)} (downloaded)`),
+    wnewDone.output.split('\n').filter((l) => l.includes('fixture=')).join(' | '));
+  check('second V1 claim reused the already-downloaded fixture (one download total)',
+    /downloads=1/.test(wnewDone.output) &&
+    (wnewDone.output.match(new RegExp(`fixture=${V1.slice(0, 8)} \\(reused\\)`)) ?? []).length >= 1,
+    wnewDone.output);
+  const viewH2after = await jobView(PORT1, jobH2.job.id);
+  const viewH4 = await jobView(PORT1, jobH4.job.id);
+  check('split V1 job completed against V1 by the V2-only worker',
+    viewH2after.complete === true && viewH2after.fixtureVersion === V1);
+  check('second V1 job completed with the reused generation',
+    viewH4.complete === true && viewH4.fixtureVersion === V1);
+
+  // Release the restart-surviving worker: it finishes jobH1 under its original
+  // token, then claims and completes the V2 job in the same process.
+  writeFileSync(join(RUN, 'resumeH'), 'go');
+  const wmixDone = await wmix.done;
+  check('same default worker mixed two generations in one process',
+    wmixDone.code === 0 && wmixDone.output.includes(`fixture=${V1.slice(0, 8)}`) &&
+    wmixDone.output.includes(`fixture=${V2.slice(0, 8)}`));
+  check('wmix reused the local V1 fixture and downloaded V2 exactly once',
+    /downloads=1/.test(wmixDone.output) && wmixDone.output.includes(`fixture=${V2.slice(0, 8)} (downloaded)`) &&
+    wmixDone.output.includes(`fixture=${V1.slice(0, 8)} (reused)`),
+    wmixDone.output.split('\n').filter((l) => l.includes('fixture=')).join(' | '));
+
+  const viewH1 = await jobView(PORT1, jobH1.job.id);
+  const viewH3 = await jobView(PORT1, jobH3.job.id);
+  check('V1 job completed and stays verified against V1 (pre-restart lease submitted after restart)',
+    viewH1.complete === true && viewH1.fixtureVersion === V1);
+  check('V2 job completed and is verified against V2',
+    viewH3.complete === true && viewH3.fixtureVersion === V2);
+
+  // Same-numbered tiles keep two isolated values per generation.
+  const t7v1 = await api(PORT1, 'GET', `/jobs/${jobH1.job.id}/tiles/7`);
+  const t7v2 = await api(PORT1, 'GET', `/jobs/${jobH3.job.id}/tiles/7`);
+  check('same tile number holds different confirmed values under the two fixtures',
+    t7v1.body.confirmed === true && t7v2.body.confirmed === true &&
+    t7v1.body.value === expectedValue(fx, 7) && t7v2.body.value === expectedValue(fxV2, 7) &&
+    t7v1.body.value !== t7v2.body.value,
+    `v1=${t7v1.body.value} v2=${t7v2.body.value}`);
+  const t42v1 = await api(PORT1, 'GET', `/jobs/${jobH1.job.id}/tiles/42`);
+  const t42v2 = await api(PORT1, 'GET', `/jobs/${jobH3.job.id}/tiles/42`);
+  check('both generations confirm tile 42 with their own pinned override',
+    t42v1.body.fixtureVersion === V1 && t42v2.body.fixtureVersion === V2 &&
+    t42v1.body.value === fx.overrides['42'] && t42v2.body.value === fxV2.overrides['42'] &&
+    t42v1.body.value !== t42v2.body.value,
+    `v1=${JSON.stringify(t42v1.body)} v2=${JSON.stringify(t42v2.body)}`);
+
+  // The worker-level caches are keyed per version: wmix touched the same tile
+  // numbers in both generations and keeps separate entries for each.
+  const cacheLine = wmixDone.output.split('\n').find((l) => l.includes('cachePerVersion='));
+  check('worker value cache is isolated per fixture version (same tile numbers, two entries)',
+    !!cacheLine && cacheLine.includes(`${V1.slice(0, 8)}=`) && cacheLine.includes(`${V2.slice(0, 8)}=`),
+    cacheLine ?? 'no cache line');
+
+  // A submission computed with the wrong generation is rejected as MISMATCH,
+  // never confirmed against the job's pinned fixture. Claiming a split portion
+  // inherits the owning job's fixture version.
+  const claimH = await api(PORT1, 'POST', '/claims', { workerId: 'wh2', jobId: jobHbig.job.id, leaseMs: 30000 });
+  check('claim on a split V2 portion inherits the job fixture version',
+    claimH.status === 201 && claimH.body.fixtureVersion === V2);
+  const wrongGen = await api(PORT1, 'POST', `/segments/${claimH.body.segment.id}/submissions`, {
+    token: claimH.body.token, batchId: 'h-wrong-gen',
+    results: [{ tile: 1, value: expectedValue(fx, 1) }], // V1 value sent to a V2 job
+  });
+  check('value from the old fixture is rejected against a V2 job (MISMATCH)',
+    wrongGen.status === 200 && wrongGen.body.outcome.rejected[0]?.reason === 'MISMATCH' &&
+    wrongGen.body.outcome.confirmed.length === 0, JSON.stringify(wrongGen.body.outcome));
+  const rightGen = await api(PORT1, 'POST', `/segments/${claimH.body.segment.id}/submissions`, {
+    token: claimH.body.token, batchId: 'h-right-gen',
+    results: [{ tile: 1, value: expectedValue(fxV2, 1) }],
+  });
+  check('value from the correct generation confirms',
+    rightGen.status === 200 && rightGen.body.outcome.confirmed.length === 1);
+
+  // Archive count stays at two no matter how many jobs were created.
+  const archivedFinal = readdirSync(join(RUN, 's1', 'fixtures'));
+  check('fixture archive copies never grow with the number of jobs',
+    archivedFinal.length === 2, JSON.stringify(archivedFinal));
 
   // ============================================================== summary ==
   const dt = ((Date.now() - t0) / 1000).toFixed(1);
