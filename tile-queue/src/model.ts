@@ -38,6 +38,17 @@ export interface Job {
 
 export type SegmentState = 'available' | 'leased' | 'closed';
 
+/**
+ * normal portions partition a job into disjoint ranges.
+ * racing portions overlap the still-live lease of a slow portion: they are
+ * dispatched by the scheduler's "slow portion race" so an idle worker can
+ * confirm the same unconfirmed tail in parallel. A racing portion occupies a
+ * normal queue slot and is deleted as soon as its whole range is confirmed (by
+ * either party) or its lease expires -- the overlapped original lease keeps
+ * covering the range, so deleting it never loses work.
+ */
+export type SegmentKind = 'normal' | 'racing';
+
 export interface Segment {
   id: string;
   jobId: string;
@@ -48,6 +59,8 @@ export interface Segment {
   epoch: number; // bumped on every (re)assignment; token below is only valid for the current epoch
   token: string | null;
   expiresAt: number | null;
+  kind: SegmentKind; // 'racing' for overlapping race tails; absent/'normal' in older state files
+  raceOf: string | null; // racing portions only: id of the overlapped original portion
 }
 
 export interface RejectedTile {
@@ -189,6 +202,11 @@ export class Store {
     this.file = join(dir, 'state.json');
     if (existsSync(this.file)) {
       this.state = JSON.parse(readFileSync(this.file, 'utf8')) as State;
+      // state files written before slow-portion races lack the new fields
+      for (const s of Object.values(this.state.segments)) {
+        s.kind ??= 'normal';
+        s.raceOf ??= null;
+      }
     } else {
       this.state = { jobs: {}, segments: {}, confirmed: {}, batches: {} };
       this.save();
@@ -205,11 +223,42 @@ export class Store {
     return this.state.confirmed[jobId] ?? [];
   }
 
-  /** number of independently claimable portions currently held by the queue */
+  /** number of independently claimable portions currently held by the queue.
+   *  A racing portion whose lease has already expired stops counting even
+   *  before its next sweep, since an idle claim will delete it. */
   usedSegments(): number {
+    const now = Date.now();
     let n = 0;
-    for (const s of Object.values(this.state.segments)) if (s.state !== 'closed') n++;
+    for (const s of Object.values(this.state.segments)) {
+      if (s.state === 'closed') continue;
+      if (s.kind === 'racing' && s.state === 'leased' && (s.expiresAt ?? 0) <= now) continue;
+      n++;
+    }
     return n;
+  }
+
+  /**
+   * Delete racing portions whose work is gone or whose lease is over:
+   *   - the whole range is now confirmed (by either side) -- its slot frees
+   *     immediately; the job-complete sweep closes everything anyway
+   *   - the lease expired -- an overlapping portion with no valid lease has
+   *     no further use; the original lease keeps covering the same range
+   *  Returns the ids of the removed portions.
+   */
+  sweepRacing(): string[] {
+    const now = Date.now();
+    const removed: string[] = [];
+    for (const s of Object.values(this.state.segments)) {
+      if (s.kind !== 'racing') continue;
+      const fullyConfirmed = fullyCovers(this.confirmedOf(s.jobId), s.start, s.end);
+      const leaseGone = s.state === 'leased' && (s.expiresAt ?? 0) <= now;
+      if (fullyConfirmed || leaseGone) {
+        delete this.state.segments[s.id];
+        removed.push(s.id);
+      }
+    }
+    if (removed.length > 0) this.save();
+    return removed;
   }
 
   isComplete(jobId: string): boolean {
@@ -232,6 +281,7 @@ export class Store {
     const seg: Segment = {
       id: randomUUID(), jobId: job.id, start, end,
       state: 'available', owner: null, epoch: 0, token: null, expiresAt: null,
+      kind: 'normal', raceOf: null,
     };
     this.state.jobs[job.id] = job;
     this.state.segments[seg.id] = seg;
@@ -255,6 +305,7 @@ export class Store {
         .map((s) => ({
           id: s.id, start: s.start, end: s.end, state: s.state,
           owner: s.owner, epoch: s.epoch, expiresAt: s.expiresAt,
+          kind: s.kind, raceOf: s.raceOf,
         })),
     };
   }
@@ -273,6 +324,10 @@ export class Store {
 
   claim(workerId: string, jobId: string | undefined, leaseMs: number | undefined):
     Result<{ segment: Segment; token: string; todoRanges: Range[]; takeover: boolean }> {
+    // Racing portions whose lease ran out are reclaimed here: they free their
+    // slots before anything is picked, while the overlapped original lease
+    // continues covering exactly the same tiles.
+    this.sweepRacing();
     const now = Date.now();
     const lease = Math.max(100, Math.min(leaseMs ?? this.cfg.defaultLeaseMs, this.cfg.maxLeaseMs));
     const jobCreated = (s: Segment) => this.state.jobs[s.jobId]?.createdAt ?? 0;
@@ -326,6 +381,7 @@ export class Store {
     seg.token = null;
     seg.expiresAt = null;
     this.save();
+    this.sweepRacing(); // a racing tail fully confirmed elsewhere may be releasable now
     return { ok: true, segment: seg };
   }
 
@@ -410,6 +466,10 @@ export class Store {
       }
     }
     this.save();
+    // Racing portions free their slot as soon as their whole range is
+    // confirmed (by either party) -- on job completion they were closed
+    // above and the sweep simply removes them.
+    this.sweepRacing();
     return { ok: true, batchId, replay: false, outcome, jobComplete: this.isComplete(seg.jobId) };
   }
 
@@ -430,6 +490,9 @@ export class Store {
     Result<{ retained: Segment; spawned: Segment }> {
     const seg = this.state.segments[segmentId];
     if (!seg) return err(404, 'UNKNOWN_SEGMENT', 'no such segment');
+    if (seg.kind === 'racing') {
+      return err(409, 'RACE_CONFLICT', 'racing portions cannot be split further');
+    }
     if (!Number.isInteger(fromTile)) return err(400, 'BAD_BODY', 'fromTile must be an integer');
     if (seg.state === 'closed') return err(409, 'SEGMENT_CLOSED', 'segment is closed');
     if (seg.state === 'leased' && (seg.expiresAt ?? 0) <= Date.now()) {
@@ -450,11 +513,67 @@ export class Store {
     const tail: Segment = {
       id: randomUUID(), jobId: seg.jobId, start: cut, end: seg.end,
       state: 'available', owner: null, epoch: 0, token: null, expiresAt: null,
+      kind: 'normal', raceOf: null,
     };
     seg.end = cut - 1;
     this.state.segments[tail.id] = tail;
     this.save();
     return { ok: true, retained: seg, spawned: tail };
+  }
+
+  /**
+   * Start a slow-portion race: dispatch the not-yet-confirmed tail of a leased
+   * portion as a NEW overlapping racing portion that idle workers can claim.
+   *
+   * Unlike a split, the original lease is left completely untouched and keeps
+   * covering its whole original range -- both sides may therefore confirm the
+   * same tiles. Each tile counts on its first valid confirmation only (the
+   * shared confirmed ranges deduplicate), so either side going offline leaves
+   * the other able to finish the overlap as long as its own lease is valid.
+   *
+   * The racing portion occupies one normal queue slot. It is deleted (slot
+   * released) once its whole range is confirmed by either side, or once its
+   * lease expires. The job only completes when the original range is fully
+   * confirmed.
+   */
+  startRace(segmentId: string, fromTile: number | undefined):
+    Result<{ original: Segment; racing: Segment }> {
+    const seg = this.state.segments[segmentId];
+    if (!seg) return err(404, 'UNKNOWN_SEGMENT', 'no such segment');
+    if (seg.kind === 'racing') {
+      return err(409, 'RACE_CONFLICT', 'a racing portion cannot itself be raced');
+    }
+    if (seg.state !== 'leased') {
+      return err(409, 'RACE_CONFLICT', 'races are dispatched from a currently leased portion');
+    }
+    if ((seg.expiresAt ?? 0) <= Date.now()) {
+      return err(409, 'LEASE_EXPIRED', 'the lease to race against has already expired; claim the portion instead');
+    }
+    // At most one overlapping race per portion keeps the overlap graph flat.
+    const alreadyRacing = Object.values(this.state.segments)
+      .some((s) => s.raceOf === seg.id && s.state !== 'closed');
+    if (alreadyRacing) {
+      return err(409, 'RACE_CONFLICT', 'this portion already has an active racing tail');
+    }
+    if (this.usedSegments() >= this.cfg.maxSegments) {
+      return err(409, 'QUEUE_FULL', `queue holds the maximum of ${this.cfg.maxSegments} portions; the racing tail would add another`);
+    }
+    const lo = Math.max(fromTile ?? seg.start, seg.start);
+    if (!Number.isInteger(lo) || lo > seg.end) {
+      return err(409, 'RACE_CONFLICT', 'race start point is beyond the portion end');
+    }
+    const cut = firstUncovered(this.confirmedOf(seg.jobId), lo, seg.end);
+    if (cut === null) {
+      return err(409, 'RACE_CONFLICT', 'nothing unconfirmed remains in this portion; nothing to race');
+    }
+    const racing: Segment = {
+      id: randomUUID(), jobId: seg.jobId, start: cut, end: seg.end,
+      state: 'available', owner: null, epoch: 0, token: null, expiresAt: null,
+      kind: 'racing', raceOf: seg.id,
+    };
+    this.state.segments[racing.id] = racing;
+    this.save();
+    return { ok: true, original: seg, racing };
   }
 
   /**
@@ -466,6 +585,9 @@ export class Store {
     const seg = this.state.segments[segmentId];
     if (!seg) return err(404, 'UNKNOWN_SEGMENT', 'no such segment');
     if (seg.state === 'closed') return err(409, 'SEGMENT_CLOSED', 'segment is closed');
+    if (seg.kind === 'racing') {
+      return err(409, 'RACE_CONFLICT', 'racing portions overlap rather than partition; use release or let the race finish/expire');
+    }
     const now = Date.now();
     const front = Object.values(this.state.segments).find(
       (s) => s.jobId === seg.jobId && s.end === seg.start - 1 && s.state === 'leased' && (s.expiresAt ?? 0) > now,
@@ -482,11 +604,16 @@ export class Store {
   // -------------------------------------------------------------- misc ----
 
   stats() {
+    let racing = 0;
+    for (const s of Object.values(this.state.segments)) {
+      if (s.kind === 'racing' && s.state !== 'closed') racing++;
+    }
     return {
       segmentsUsed: this.usedSegments(),
       maxSegments: this.cfg.maxSegments,
       jobs: Object.keys(this.state.jobs).length,
       segments: Object.keys(this.state.segments).length,
+      racingPortions: racing,
       batches: Object.keys(this.state.batches).length,
     };
   }

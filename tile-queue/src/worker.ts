@@ -206,6 +206,12 @@ class Worker {
         log(`batch ${batchId} -> HTTP ${status} ${body?.error ?? ''} (as expected)`);
         continue;
       }
+      // A racing portion can be deleted server-side once its range is fully
+      // confirmed by the other side or its lease expired: re-claim instead
+      // of treating the missing portion as a hard failure.
+      if (status === 404 && body?.error === 'UNKNOWN_SEGMENT') {
+        throw new LeaseLost(404, 'UNKNOWN_SEGMENT');
+      }
       if (status === 403) throw new LeaseLost(status, body?.error ?? 'FORBIDDEN');
       if (status !== 200) throw new Error(`submit failed: ${status} ${JSON.stringify(body)}`);
       const o = body.outcome;
@@ -242,23 +248,41 @@ class Worker {
 
   async submitAll(): Promise<void> {
     for (;;) {
+      // Re-sync the todo ranges before every batch: when racing another
+      // worker on an overlapping portion, the service may have just
+      // confirmed some of our queued tiles, so we skip computing/sending
+      // them. At most the single in-flight batch can ever be duplicate work.
+      await this.syncTodo();
       const tiles = this.take(BATCH_SIZE * 10);
-      if (tiles.length === 0) break;
+      if (tiles.length === 0) {
+        log('nothing left to submit in this portion (other side confirmed the remainder)');
+        break;
+      }
       await this.submitTiles(tiles);
     }
+  }
+
+  /** refresh ranges/coverage from the service without the log line */
+  async syncTodo(): Promise<void> {
+    const l = this.lease;
+    if (!l) throw new Error('no active claim');
+    const { status, body } = await apiWithRetry('GET', `/segments/${l.segmentId}?token=${l.token}`);
+    if (status === 404 && body?.error === 'UNKNOWN_SEGMENT') {
+      throw new LeaseLost(404, 'UNKNOWN_SEGMENT');
+    }
+    if (status !== 200) throw new Error(`requery failed: ${status} ${JSON.stringify(body)}`);
+    l.start = body.start;
+    l.end = body.end;
+    l.todo = body.todoRanges;
   }
 
   async requery(): Promise<void> {
     const l = this.lease;
     if (!l) throw new Error('no active claim');
-    const { status, body } = await apiWithRetry('GET', `/segments/${l.segmentId}?token=${l.token}`);
-    if (status !== 200) throw new Error(`requery failed: ${status} ${JSON.stringify(body)}`);
-    l.start = body.start;
-    l.end = body.end;
-    l.todo = body.todoRanges;
+    await this.syncTodo();
     log(
-      `requery seg ${l.segmentId.slice(0, 8)} -> [${body.start}, ${body.end}] state=${body.state} ` +
-      `tokenValid=${body.tokenValid} leaseValid=${body.leaseValid} todo=${body.todoRanges.reduce((n: number, [a, b]: Range) => n + (b - a + 1), 0)}`,
+      `requery seg ${l.segmentId.slice(0, 8)} -> [${l.start}, ${l.end}] state=leased ` +
+      `todo=${l.todo.reduce((n: number, [a, b]: Range) => n + (b - a + 1), 0)}`,
     );
   }
 
@@ -296,6 +320,9 @@ class Worker {
         return;
       }
       try {
+        // submitAll re-syncs todo before each batch; in a race the portion
+        // may be swept away (404) or the lease lost (403) mid-work -- either
+        // way just re-claim and continue from the local cache.
         await this.submitAll();
       } catch (e) {
         if (e instanceof LeaseLost) {
@@ -304,7 +331,12 @@ class Worker {
         }
         throw e;
       }
-      await this.release();
+      try {
+        await this.release();
+      } catch (e) {
+        if (e instanceof LeaseLost) continue; // the portion was closed/swept by a racer
+        throw e;
+      }
     }
     throw new Error('claim loop exceeded safety bound');
   }
@@ -327,11 +359,32 @@ async function runSteps(worker: Worker, steps: any[]): Promise<void> {
       const ok = await worker.claim(typeof step.claim === 'object' ? step.claim : {});
       if (!ok) return;
     } else if ('submitN' in step) {
-      await worker.submitN(Number(step.submitN), { expectStatus: step.expectStatus });
+      try {
+        await worker.submitN(Number(step.submitN), { expectStatus: step.expectStatus });
+      } catch (e) {
+        // A racing portion can be swept away (fully confirmed by the other
+        // side, or lease expired) before the parked worker wakes: the work is
+        // durably done, so ending the script cleanly is the right outcome.
+        if (!step.expectStatus && e instanceof LeaseLost) {
+          log(`${e.message}; portion gone, remaining work is covered elsewhere`);
+          worker.lease = null;
+          return;
+        }
+        throw e;
+      }
     } else if ('computeN' in step) {
       worker.computeN(Number(step.computeN));
     } else if ('submitAll' in step) {
-      await worker.submitAll();
+      try {
+        await worker.submitAll();
+      } catch (e) {
+        if (e instanceof LeaseLost) {
+          log(`${e.message}; portion gone, remaining work is covered elsewhere`);
+          worker.lease = null;
+          return;
+        }
+        throw e;
+      }
     } else if ('sleep' in step) {
       await sleep(Number(step.sleep));
     } else if ('waitFile' in step) {

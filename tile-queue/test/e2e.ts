@@ -16,6 +16,7 @@ const fx = loadFixture(FIXTURE);
 
 const PORT1 = 18100 + Math.floor(Math.random() * 400);
 const PORT2 = PORT1 + 500;
+const PORT3 = PORT2 + 500;
 
 // ------------------------------------------------------------ helpers ------
 
@@ -195,7 +196,7 @@ async function main(): Promise<void> {
 
   // Server S1: main scenario server. 15 s default lease so "slow" workers
   // stay valid while stalled; per-claim short leases drive the expiry tests.
-  const s1 = startServer('S1', PORT1, join(RUN, 's1'), 10, 15000);
+  let s1 = startServer('S1', PORT1, join(RUN, 's1'), 10, 15000);
   await waitHealthy(PORT1, s1);
   console.log(`· S1 up on :${PORT1} (maxSegments=10, leaseMs=15000)`);
 
@@ -346,8 +347,8 @@ async function main(): Promise<void> {
 
   s1.kill('SIGKILL');
   await sleep(400);
-  const s1b = startServer('S1', PORT1, join(RUN, 's1'), 10, 15000); // same data dir
-  await waitHealthy(PORT1, s1b);
+  s1 = startServer('S1', PORT1, join(RUN, 's1'), 10, 15000); // same data dir
+  await waitHealthy(PORT1, s1);
   console.log('· S1 restarted on the same data dir');
 
   const viewDafter = await jobView(PORT1, jobD.job.id);
@@ -441,6 +442,340 @@ async function main(): Promise<void> {
   check('job G complete with the full range confirmed', viewG.complete === true && JSON.stringify(viewG.confirmedRanges) === '[[1,300]]');
   const statsFinal = await api(PORT1, 'GET', '/stats');
   check('completed portions released their slots', statsFinal.body.segmentsUsed <= 8, JSON.stringify(statsFinal.body));
+
+  // ============================================================== Phase H ==
+  banner('Phase H — slow-portion racing: overlapping tails, interleaved confirms, offline peers');
+
+  // ---------------------------------------------------------- Phase H1 -----
+  banner('Phase H1 — race tail dispatched to an idle worker; both sides confirm in interleaved batches');
+  const jobH1 = (await api(PORT1, 'POST', '/jobs', { start: 1, end: 200 })).body;
+  check('job H1 [1,200] accepted', !!jobH1.job?.id);
+  const segH1 = jobH1.segment.id;
+
+  const w11 = runWorker('w11', PORT1, {
+    jobId: jobH1.job.id,
+    steps: [
+      { claim: { leaseMs: 30000 } },
+      { submitN: 20 }, // confirms 1..20, then slows down
+      { waitFile: join(RUN, 'raceH1-1') },
+      { requery: true },
+      { submitN: 20 }, // tiles 51..70: 41..50 already confirmed by the racer
+      { waitFile: join(RUN, 'raceH1-2') },
+      { requery: true }, // 111..120 just confirmed by the racer
+      { submitN: 20 }, // skips 111..120, sends 121..140
+      { waitFile: join(RUN, 'raceH1-3') },
+      { requery: true },
+      { submitAll: true }, // finishes whatever remains under its original token
+    ],
+  });
+  await waitFor('w11 confirmed 1..20', async () => (await jobView(PORT1, jobH1.job.id)).confirmedCount === 20);
+
+  const raceH1 = await api(PORT1, 'POST', `/segments/${segH1}/racing`, {}, true);
+  check('racing tail [21,200] spawned while the original lease keeps [1,200]',
+    raceH1.status === 201 &&
+    raceH1.body.racing.kind === 'racing' &&
+    raceH1.body.racing.start === 21 && raceH1.body.racing.end === 200 &&
+    raceH1.body.original.start === 1 && raceH1.body.original.end === 200 &&
+    raceH1.body.original.owner === 'w11',
+    JSON.stringify(raceH1.body));
+  check('racing dispatch occupied a queue slot',
+    (await api(PORT1, 'GET', '/stats')).body.racingPortions === 1);
+  const raceH1again = await api(PORT1, 'POST', `/segments/${segH1}/racing`, {}, true);
+  check('a second race on the same portion -> 409 RACE_CONFLICT',
+    raceH1again.status === 409 && raceH1again.body.error === 'RACE_CONFLICT');
+
+  const w12 = runWorker('w12', PORT1, {
+    jobId: jobH1.job.id,
+    steps: [
+      { claim: { leaseMs: 30000 } }, // claims the racing tail [21,200]
+      { submitN: 30 }, // confirms 21..50
+      { waitFile: join(RUN, 'raceH1-r1') },
+      { submitN: 40 }, // 51..70 alreadyConfirmed (w11 got there first), then confirms 71..90
+      { waitFile: join(RUN, 'raceH1-r2') },
+      { submitN: 30 }, // confirms 91..110, then 111..120
+      { release: true }, // racing tail still has gaps: released back as available
+    ],
+  });
+  await waitFor('racer w12 confirmed 21..50', async () => (await jobView(PORT1, jobH1.job.id)).confirmedCount === 50);
+  writeFileSync(join(RUN, 'raceH1-1'), 'go');
+  await waitFor('interleaved: w11 confirmed 51..70, count reaches 70',
+    async () => (await jobView(PORT1, jobH1.job.id)).confirmedCount === 70);
+  writeFileSync(join(RUN, 'raceH1-r1'), 'go');
+  await waitFor('interleaved: w12 confirmed 71..90 (51..70 only alreadyConfirmed), count reaches 90',
+    async () => (await jobView(PORT1, jobH1.job.id)).confirmedCount === 90);
+
+  writeFileSync(join(RUN, 'raceH1-r2'), 'go');
+  await waitFor('w12 confirmed 91..120', async () => (await jobView(PORT1, jobH1.job.id)).confirmedCount === 120);
+  writeFileSync(join(RUN, 'raceH1-2'), 'go');
+  await waitFor('w11 skipped 111..120 and confirmed 121..140',
+    async () => (await jobView(PORT1, jobH1.job.id)).confirmedCount === 140);
+  const w12r = await w12.done;
+  check('racer released the still-gapped racing portion cleanly', w12r.code === 0);
+  check('each overlapping tile counted on its first valid confirmation only (no double count)',
+    (await jobView(PORT1, jobH1.job.id)).confirmedCount === 140);
+
+  writeFileSync(join(RUN, 'raceH1-3'), 'go');
+  const w11r = await w11.done;
+  const viewH1 = await jobView(PORT1, jobH1.job.id);
+  check('job H1 completes only once the whole original range [1,200] is confirmed',
+    w11r.code === 0 && viewH1.complete === true && JSON.stringify(viewH1.confirmedRanges) === '[[1,200]]');
+  const statsH1 = (await api(PORT1, 'GET', '/stats')).body;
+  check('racing slot released when the tail work finished', statsH1.racingPortions === 0);
+
+  // ---------------------------------------------------------- Phase H2 -----
+  banner('Phase H2 — one side goes offline; the other finishes the overlap under its still-valid lease');
+  const jobH2 = (await api(PORT1, 'POST', '/jobs', { start: 1, end: 150 })).body;
+  const slowH2 = await api(PORT1, 'POST', '/claims', { workerId: 'w13', jobId: jobH2.job.id, leaseMs: 30000 });
+  const segH2 = slowH2.body.segment.id;
+  const tokH2 = slowH2.body.token;
+  const subH2a = await api(PORT1, 'POST', `/segments/${segH2}/submissions`, {
+    token: tokH2, batchId: 'h2-slow-1', results: resultsFor(1, 30),
+  });
+  check('slow side confirmed 1..30', subH2a.status === 200 && subH2a.body.outcome.confirmed.length === 30);
+
+  const raceH2 = await api(PORT1, 'POST', `/segments/${segH2}/racing`, { fromTile: 31 }, true);
+  check('racing tail [31,150] dispatched', raceH2.status === 201 && raceH2.body.racing.start === 31);
+
+  const w14 = runWorker('w14', PORT1, {
+    jobId: jobH2.job.id,
+    steps: [
+      { claim: { leaseMs: 1500 } }, // short lease; this racer will "go offline" past expiry
+      { submitN: 25 }, // confirms 31..55
+      { waitFile: join(RUN, 'raceH2-offline') }, // stays parked until the test says so
+      { submitAll: true }, // lease is dead by then: LeaseLost -> re-claim
+      { release: true },
+    ],
+  });
+  await waitFor('racer w14 confirmed 31..55', async () => (await jobView(PORT1, jobH2.job.id)).confirmedCount === 55);
+
+  // The slow side's valid lease still covers the original [1,150]: overlapping
+  // submissions into the racing area must be accepted; first confirm wins.
+  const subH2b = await api(PORT1, 'POST', `/segments/${segH2}/submissions`, {
+    token: tokH2, batchId: 'h2-slow-2', results: resultsFor(46, 70),
+  });
+  check('slow side confirms into the racing overlap under the original token',
+    subH2b.status === 200 &&
+    subH2b.body.outcome.confirmed.length === 15 && // 56..70 newly confirmed
+    subH2b.body.outcome.alreadyConfirmed.length === 10, // 46..55 first confirmed by w14
+    JSON.stringify(subH2b.body.outcome));
+
+  const statsH2beforeExpiry = (await api(PORT1, 'GET', '/stats')).body;
+  await sleep(1700); // w14's short lease expires while it is still parked (offline)
+  const viewH2mid = await jobView(PORT1, jobH2.job.id);
+  const racingH2 = viewH2mid.segments.find((s: any) => s.kind === 'racing');
+  const statsH2expired = (await api(PORT1, 'GET', '/stats')).body;
+  check('expired racing portion no longer counts against the cap (record kept until next claim, original lease untouched)',
+    statsH2expired.segmentsUsed === statsH2beforeExpiry.segmentsUsed - 1 &&
+    statsH2expired.racingPortions === 1 &&
+    racingH2.state === 'leased' && racingH2.owner === 'w14' &&
+    viewH2mid.segments.find((s: any) => s.owner === 'w13').end === 150,
+    JSON.stringify(statsH2expired));
+
+  const nextClaimH2 = await api(PORT1, 'POST', '/claims', { workerId: 'w13b', jobId: jobH2.job.id, leaseMs: 30000 });
+  check('next claim sweeps the expired racing tail; nothing else claimable -> NO_WORK (original lease still valid)',
+    nextClaimH2.status === 404 && nextClaimH2.body.error === 'NO_WORK');
+  check('swept racing tail released its slot',
+    (await api(PORT1, 'GET', '/stats')).body.racingPortions === 0);
+
+  writeFileSync(join(RUN, 'raceH2-offline'), 'go'); // w14 wakes up after its lease died
+  const w14r = await w14.done;
+  check('offline racer exited cleanly once its swept portion could not be re-claimed', w14r.code === 0);
+
+  const subH2c = await api(PORT1, 'POST', `/segments/${segH2}/submissions`, {
+    token: tokH2, batchId: 'h2-slow-3', results: resultsFor(71, 150),
+  });
+  const viewH2 = await jobView(PORT1, jobH2.job.id);
+  check('still-valid original side alone completes the job across the former overlap',
+    subH2c.status === 200 && viewH2.complete === true && JSON.stringify(viewH2.confirmedRanges) === '[[1,150]]');
+
+  // ---------------------------------------------------------- Phase H3 -----
+  banner('Phase H3 — racing slot released on lease expiry; next claim purges it and picks other work');
+  const jobH3 = (await api(PORT1, 'POST', '/jobs', { start: 1, end: 80 })).body;
+  const jobH3b = (await api(PORT1, 'POST', '/jobs', { start: 200, end: 220 })).body;
+  check('two H3 jobs accepted', !!jobH3.job?.id && !!jobH3b.job?.id);
+  const slowH3 = await api(PORT1, 'POST', '/claims', { workerId: 'w15', jobId: jobH3.job.id, leaseMs: 30000 });
+  await api(PORT1, 'POST', `/segments/${slowH3.body.segment.id}/submissions`, {
+    token: slowH3.body.token, batchId: 'h3-slow', results: resultsFor(1, 10),
+  });
+  const raceH3 = await api(PORT1, 'POST', `/segments/${slowH3.body.segment.id}/racing`, {}, true);
+  check('racing tail created for H3', raceH3.status === 201);
+  const w15 = runWorker('w15b', PORT1, {
+    jobId: jobH3.job.id,
+    steps: [{ claim: { leaseMs: 1200 } }, { waitFile: join(RUN, 'raceH3-die') }, { submitAll: true }],
+  });
+  await waitFor('racer claimed the H3 racing tail', async () => {
+    const v = await jobView(PORT1, jobH3.job.id);
+    return v.segments.some((s: any) => s.kind === 'racing' && s.owner === 'w15b');
+  });
+  await sleep(1400); // racing lease expires; racer is still parked
+  const reclaimH3 = await api(PORT1, 'POST', '/claims', { workerId: 'w15c', leaseMs: 30000 });
+  check('next claim purged the expired racing tail and gave the idle worker a normal portion',
+    reclaimH3.status === 201 && reclaimH3.body.segment.kind === 'normal' &&
+    reclaimH3.body.takeover === false,
+    JSON.stringify(reclaimH3.body.segment));
+  const statsH3after = await api(PORT1, 'GET', '/stats');
+  check('purged racing tail released its slot (racing record gone, count back within cap)',
+    statsH3after.body.racingPortions === 0 && statsH3after.body.segmentsUsed <= statsH3after.body.maxSegments);
+  writeFileSync(join(RUN, 'raceH3-die'), 'go'); // parked racer wakes: its portion was deleted -> exits on NO_WORK
+  const w15r = await w15.done;
+  check('parked racer whose portion was swept re-claimed, found no work and exited cleanly', w15r.code === 0);
+
+  // ---------------------------------------------------------- Phase H4 -----
+  banner('Phase H4 — restart restores confirmed results and both sides\' unexpired leases');
+  const jobH4 = (await api(PORT1, 'POST', '/jobs', { start: 1, end: 200 })).body;
+  const segH4 = jobH4.segment.id;
+  const w16 = runWorker('w16', PORT1, {
+    jobId: jobH4.job.id,
+    steps: [
+      { claim: { leaseMs: 30000 } },
+      { submitN: 20 }, // 1..20, then waits until the restart is over
+      { waitFile: join(RUN, 'raceH4-1') },
+      { requery: true },
+      { submitAll: true },
+      { release: true },
+    ],
+  });
+  await waitFor('w16 confirmed 1..20', async () => (await jobView(PORT1, jobH4.job.id)).confirmedCount === 20);
+  await api(PORT1, 'POST', `/segments/${segH4}/racing`, {}, true);
+  const w17 = runWorker('w17', PORT1, {
+    jobId: jobH4.job.id,
+    steps: [
+      { claim: { leaseMs: 30000 } },
+      { submitN: 20 }, // racing side confirms 21..40, then waits too
+      { waitFile: join(RUN, 'raceH4-r1') },
+      { requery: true },
+      { submitAll: true },
+      { release: true },
+    ],
+  });
+  await waitFor('w17 racing confirmed 21..40', async () => (await jobView(PORT1, jobH4.job.id)).confirmedCount === 40);
+
+  s1.kill('SIGKILL');
+  await sleep(400);
+  s1 = startServer('S1', PORT1, join(RUN, 's1'), 10, 15000);
+  await waitHealthy(PORT1, s1);
+  console.log('· S1 restarted again with racing state on disk');
+
+  const viewH4after = await jobView(PORT1, jobH4.job.id);
+  check('confirmed results survived the restart', viewH4after.confirmedCount === 40 && !viewH4after.complete);
+  check('both unexpired leases recovered (original + racing, both still leased)',
+    viewH4after.segments.length === 2 &&
+    viewH4after.segments.every((s: any) => s.state === 'leased' && (s.expiresAt ?? 0) > Date.now()) &&
+    viewH4after.segments.some((s: any) => s.kind === 'racing' && s.owner === 'w17') &&
+    viewH4after.segments.some((s: any) => s.kind === 'normal' && s.owner === 'w16'),
+    JSON.stringify(viewH4after.segments));
+
+  writeFileSync(join(RUN, 'raceH4-r1'), 'go');
+  writeFileSync(join(RUN, 'raceH4-1'), 'go');
+  const [w16r, w17r] = await Promise.all([w16.done, w17.done]);
+  const viewH4 = await jobView(PORT1, jobH4.job.id);
+  check('both sides kept confirming under pre-restart tokens and the job completed',
+    w16r.code === 0 && w17r.code === 0 && viewH4.complete === true &&
+    JSON.stringify(viewH4.confirmedRanges) === '[[1,200]]');
+
+  // ---------------------------------------------------------- Phase H5 -----
+  banner('Phase H5 — racing dispatch counts against the global cap (fresh server, maxSegments=2)');
+  const s3 = startServer('S3', PORT3, join(RUN, 's3'), 2, 5000);
+  await waitHealthy(PORT3, s3);
+  console.log(`· S3 up on :${PORT3} (maxSegments=2)`);
+  const jH5a = (await api(PORT3, 'POST', '/jobs', { start: 1, end: 60 })).body;
+  const jH5b = (await api(PORT3, 'POST', '/jobs', { start: 61, end: 90 })).body;
+  check('two jobs fill the two slots', !!jH5a.job && !!jH5b.job);
+  const claimH5 = await api(PORT3, 'POST', '/claims', { workerId: 'w18', jobId: jH5a.job.id, leaseMs: 30000 });
+  const raceFull = await api(PORT3, 'POST', `/segments/${claimH5.body.segment.id}/racing`, {}, true);
+  check('racing tail at the cap -> 409 QUEUE_FULL',
+    raceFull.status === 409 && raceFull.body.error === 'QUEUE_FULL');
+  const finishH5b = await api(PORT3, 'POST', '/claims', { workerId: 'w19', jobId: jH5b.job.id, leaseMs: 30000 });
+  const subH5b = await api(PORT3, 'POST', `/segments/${finishH5b.body.segment.id}/submissions`, {
+    token: finishH5b.body.token, batchId: 'h5b', results: resultsFor(61, 90),
+  });
+  check('completing the second job freed a slot', subH5b.body.jobComplete === true);
+  const raceOk = await api(PORT3, 'POST', `/segments/${claimH5.body.segment.id}/racing`, {}, true);
+  check('racing tail accepted once a slot is free', raceOk.status === 201 && raceOk.body.racing.kind === 'racing');
+  const subH5a = await api(PORT3, 'POST', `/segments/${claimH5.body.segment.id}/submissions`, {
+    token: claimH5.body.token, batchId: 'h5a', results: resultsFor(1, 60),
+  });
+  check('original lease finishes the whole job and the racing slot is released',
+    subH5a.body.jobComplete === true && (await api(PORT3, 'GET', '/stats')).body.racingPortions === 0);
+  s3.kill('SIGKILL');
+
+  // ---------------------------------------------------------- Phase H6 -----
+  banner('Phase H6 — default worker loops cope with a racing tail (portion swept mid-work)');
+  const jobH6 = (await api(PORT1, 'POST', '/jobs', { start: 1, end: 240 })).body;
+  check('job H6 [1,240] accepted', !!jobH6.job?.id);
+  await api(PORT1, 'POST', `/segments/${jobH6.segment.id}/racing`, {}, true);
+
+  const w20 = runWorker('w20', PORT1, { jobId: jobH6.job.id, steps: [{ loop: true }] });
+  const w21 = runWorker('w21', PORT1, { jobId: jobH6.job.id, steps: [{ loop: true }] });
+  const [r20, r21] = await Promise.all([w20.done, w21.done]);
+  check('both racing worker processes exited cleanly (one may find its portion swept away)',
+    r20.code === 0 && r21.code === 0);
+  const viewH6 = await jobView(PORT1, jobH6.job.id);
+  check('raced job completes with every tile confirmed exactly once',
+    viewH6.complete === true && JSON.stringify(viewH6.confirmedRanges) === '[[1,240]]' &&
+    viewH6.confirmedCount === 240);
+  const rejectedBatches = (r20.output + r21.output).split('\n').filter((l) => /rejected=[1-9]/.test(l));
+  check('no wasted rejected work in the race (all submissions accepted or deduplicated)',
+    rejectedBatches.length === 0, rejectedBatches.join(' | '));
+
+  // ---------------------------------------------------------- Phase H7 -----
+  banner('Phase H7 — default skip behaviour: workers re-sync todo, duplicate work stays within one in-flight batch');
+  const jobH7 = (await api(PORT1, 'POST', '/jobs', { start: 1, end: 300 })).body;
+  check('job H7 [1,300] accepted', !!jobH7.job?.id);
+  const segH7 = jobH7.segment.id;
+  const w22 = runWorker('w22', PORT1, {
+    jobId: jobH7.job.id,
+    steps: [
+      { claim: { leaseMs: 30000 } },
+      { submitN: 40 }, // original side: 1..40, then parks
+      { waitFile: join(RUN, 'raceH7-1') },
+      { requery: true },
+      { submitAll: true }, // default path: skips everything the racer confirmed
+      { release: true },
+    ],
+  });
+  await waitFor('w22 confirmed 1..40', async () => (await jobView(PORT1, jobH7.job.id)).confirmedCount === 40);
+  await api(PORT1, 'POST', `/segments/${segH7}/racing`, {}, true);
+  const w23 = runWorker('w23', PORT1, {
+    jobId: jobH7.job.id,
+    steps: [
+      { claim: { leaseMs: 30000 } },
+      { submitAll: true }, // racer drives the racing tail all the way to 300
+      { release: true },
+    ],
+  });
+  await w23.done;
+  const viewH7racer = await jobView(PORT1, jobH7.job.id);
+  check('racer alone confirmed 41..300 while the original side was parked',
+    viewH7racer.confirmedCount === 300 && viewH7racer.complete === true);
+  writeFileSync(join(RUN, 'raceH7-1'), 'go');
+  const w22r = await w22.done;
+  check('original worker woke, re-synced todo and found nothing left (no recomputation storm)',
+    w22r.code === 0 && /nothing left to submit/.test(w22r.output),
+    w22r.output.split('\n').filter((l) => l.includes('w22')).slice(-4).join(' / '));
+
+  // Deterministic in-flight overlap: both sides submit a batch covering the
+  // same tiles at once; only the first valid confirmation counts and the
+  // loser's identical results come back as alreadyConfirmed.
+  const jobH7b = (await api(PORT1, 'POST', '/jobs', { start: 1, end: 100 })).body;
+  const claimH7bSlow = await api(PORT1, 'POST', '/claims', { workerId: 'w24', jobId: jobH7b.job.id, leaseMs: 30000 });
+  await api(PORT1, 'POST', `/segments/${jobH7b.segment.id}/racing`, {}, true);
+  const claimH7bRace = await api(PORT1, 'POST', '/claims', { workerId: 'w25', jobId: jobH7b.job.id, leaseMs: 30000 });
+  const firstH7b = await api(PORT1, 'POST', `/segments/${claimH7bRace.body.segment.id}/submissions`, {
+    token: claimH7bRace.body.token, batchId: 'h7b-racer', results: resultsFor(1, 25),
+  });
+  check('racer got first valid confirmation of 1..25',
+    firstH7b.status === 200 && firstH7b.body.outcome.confirmed.length === 25);
+  const secondH7b = await api(PORT1, 'POST', `/segments/${claimH7bSlow.body.segment.id}/submissions`, {
+    token: claimH7bSlow.body.token, batchId: 'h7b-slow', results: resultsFor(1, 30),
+  });
+  check('original side\'s overlapping batch: 1..25 alreadyConfirmed, only 26..30 newly confirmed',
+    secondH7b.status === 200 &&
+    secondH7b.body.outcome.alreadyConfirmed.length === 25 &&
+    secondH7b.body.outcome.confirmed.length === 5,
+    JSON.stringify(secondH7b.body.outcome));
+  const viewH7b = await jobView(PORT1, jobH7b.job.id);
+  check('overlapping confirmations still count each tile once (30, not 55)', viewH7b.confirmedCount === 30);
 
   // ============================================================== summary ==
   const dt = ((Date.now() - t0) / 1000).toFixed(1);

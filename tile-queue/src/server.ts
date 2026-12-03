@@ -8,9 +8,13 @@
 //   MAX_LEASE_MS   max lease a worker may ask  (default 300000)
 //   SCHEDULER_KEY  shared key for scheduler ops (default "dev-scheduler-key")
 //
-// All handlers mutate state synchronously once the request body is parsed, so
-// submissions, splits and returns are settled strictly in the order they take
-// effect. Every mutation is persisted before the response is sent.
+// Scheduler operations are splits, return-to-front and slow-portion races.
+// A race dispatches an *overlapping* racing tail without touching the original
+// lease; both sides then confirm the same tiles and the shared confirmed
+// ranges deduplicate first-confirm-wins. All handlers mutate state
+// synchronously once the request body is parsed, so submissions, splits,
+// races and returns are settled strictly in the order they take effect.
+// Every mutation is persisted before the response is sent.
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
@@ -149,10 +153,21 @@ const server = createServer(async (req, res) => {
     }
 
     // -- scheduler operations (shared key) -----------------------------------
-    m = path.match(/^\/segments\/([0-9a-f-]+)\/(splits|return-to-front)$/);
+    m = path.match(/^\/segments\/([0-9a-f-]+)\/(splits|return-to-front|racing)$/);
     if (method === 'POST' && m) {
       if (req.headers['x-scheduler-key'] !== cfg.schedulerKey) {
         return send(res, 403, { error: 'FORBIDDEN', message: 'valid x-scheduler-key required' });
+      }
+      if (m[2] === 'racing') {
+        const body = (await readBody(req)) as { fromTile?: number };
+        const out = store.startRace(m[1], body.fromTile as number | undefined);
+        if (!out.ok) return send(res, out.status, out);
+        console.log(
+          `[svc] race started on seg ${out.original.id.slice(0, 8)} ` +
+          `+ racing ${out.racing.id.slice(0, 8)} [${out.racing.start}, ${out.racing.end}] ` +
+          `(original lease still [${out.original.start}, ${out.original.end}])`,
+        );
+        return send(res, 201, out);
       }
       if (m[2] === 'splits') {
         const body = (await readBody(req)) as { fromTile?: number };
